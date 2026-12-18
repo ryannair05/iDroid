@@ -36,21 +36,35 @@ int g_max_active_constrained_override = 0;
 int g_fail_worker_create_count = 0;
 
 namespace {
-int g_base_nice = 0;           // the process's niceness at its start (inherited by forks)
-int g_min_nice = 0;            // lowest nice value permitted by RLIMIT_NICE
-bool g_nice_usable = false;    // qos_nice_init found it may go back to g_base_nice
-thread_local int t_nice = INT_MIN;  // the delta this thread has (INT_MIN: not set here)
+int g_base_nice = 0;            // the process's niceness at its start (inherited by forks)
+int g_min_nice = 0;             // lowest nice value permitted by RLIMIT_NICE
+bool g_nice_usable = false;     // qos_nice_init found it may go back to g_base_nice
+Lock g_nice_lock;               // serializes cross-thread setpriority + cached delta updates
+thread_local int32_t t_nice = INT32_MIN;  // fallback cache when current_thread_tls() is null
+
+int32_t* self_nice_slot() {
+  ThreadHost* th = current_thread_tls();
+  return th ? &th->nice_delta : &t_nice;
+}
 
 void set_nice_delta(int delta) {
-  if (!g_nice_usable) return;
+  qos_nice_set_delta_for(static_cast<int32_t>(syscall(SYS_gettid)), delta, self_nice_slot());
+}
+}  // namespace
+
+void qos_nice_set_delta_for(int32_t host_tid, int delta, int32_t* cached_delta) {
+  if (!g_nice_usable || host_tid <= 0) return;
   int target = g_base_nice + delta;
   if (target < g_min_nice) target = g_min_nice;
   if (target > 19) target = 19;
-  const int eff_delta = target - g_base_nice;
-  if (eff_delta == t_nice) return;
-  if (setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), target) == 0) t_nice = eff_delta;
+  const int32_t eff_delta = static_cast<int32_t>(target - g_base_nice);
+  int32_t* slot = cached_delta ? cached_delta : self_nice_slot();
+  if (__atomic_load_n(slot, __ATOMIC_ACQUIRE) == eff_delta) return;
+  Hold hold(g_nice_lock);
+  if (__atomic_load_n(slot, __ATOMIC_ACQUIRE) == eff_delta) return;
+  if (setpriority(PRIO_PROCESS, static_cast<id_t>(host_tid), target) == 0)
+    __atomic_store_n(slot, eff_delta, __ATOMIC_RELEASE);
 }
-}  // namespace
 
 void qos_nice_init() {
   errno = 0;
@@ -74,16 +88,9 @@ void qos_nice_init() {
 // done at a third of a processor's share under full load, not a tenth. Interactive and
 // user-initiated threads get a modest priority boost (within RLIMIT_NICE) so UI and
 // compositor work preempts background daemons cleanly.
-constexpr int kNiceBackground = 6, kNiceUtility = 2, kNiceUserInitiated = -2, kNiceUserInteractive = -4;
+constexpr int kNiceBackground = 6;
 
-void qos_nice_apply(uint32_t qos) {
-  int delta = 0;
-  if (qos == 1 || qos == 2) delta = kNiceBackground;
-  else if (qos == 3) delta = kNiceUtility;
-  else if (qos == 5) delta = kNiceUserInitiated;
-  else if (qos >= 6) delta = kNiceUserInteractive;
-  set_nice_delta(delta);
-}
+void qos_nice_apply(uint32_t qos) { set_nice_delta(qos_nice_delta_for_tier(qos)); }
 
 void qos_nice_background(bool background) { set_nice_delta(background ? kNiceBackground : 0); }
 
@@ -673,11 +680,13 @@ int worker_count() {
 void reset_after_fork() {
   t_worker = nullptr;
   t_constrained_worker = false;
-  // The child's one thread may be a background worker's copy: return to the process's own niceness.
-  const int prev_nice = t_nice;
-  t_nice = 0;
-  if (prev_nice != 0 && prev_nice != INT_MIN) {
-    t_nice = INT_MIN;
+  // The child's one thread may be a background/boosted thread's copy: return to the process's own niceness.
+  new (&g_nice_lock) Lock();
+  int32_t* slot = self_nice_slot();
+  const int32_t prev_nice = __atomic_load_n(slot, __ATOMIC_RELAXED);
+  __atomic_store_n(slot, 0, __ATOMIC_RELAXED);
+  if (prev_nice != 0 && prev_nice != INT32_MIN) {
+    __atomic_store_n(slot, INT32_MIN, __ATOMIC_RELAXED);
     qos_nice_apply(0);
   }
   new (&g_wq_lock) Lock();

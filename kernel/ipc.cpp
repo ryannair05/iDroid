@@ -1858,10 +1858,17 @@ inline bool ipc_spin_wait(const std::atomic<uint32_t>* seq_word, uint32_t expect
   return seq_word->load(std::memory_order_acquire) != expect;
 }
 
+struct PreSpin {
+  const std::atomic<uint32_t>* seq_word = nullptr;
+  uint32_t seq = 0;
+  uint32_t port = 0;
+  uint32_t gen = 0;
+  uint32_t moves = 0;
+};
+
 uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, int64_t timeout_ms,
                  uint32_t* out_size, uint32_t* out_member = nullptr, bool* out_more = nullptr,
-                 bool from_send_rcv = false, const std::atomic<uint32_t>* pre_spin_seq_word = nullptr,
-                 uint32_t pre_spin_seq = 0) {
+                 bool from_send_rcv = false, const PreSpin* pre_spin = nullptr) {
   static thread_local AdaptiveSpin t_rcv_spin;
   struct timespec deadline{};
   if (timeout_ms > 0) {
@@ -1870,22 +1877,26 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
     deadline.tv_nsec += (timeout_ms % 1000) * 1000000;
     if (deadline.tv_nsec >= 1000000000) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000; }
   }
+  // The port (or set) this receiver waited on (via spin or sleep): when the name no longer
+  // holds its receive right (moved away, destroyed, or the name freed and taken by another
+  // port meanwhile), or the right has left since, even if it is back under the same name by
+  // now, the receive ends with MACH_RCV_PORT_CHANGED, as XNU's does.
+  uint32_t waited_on = 0, waited_gen = 0, waited_moves = 0;
+  uint32_t slept_on = 0;
   bool spun = false;
-  if (pre_spin_seq_word && timeout_ms != 0) {
+  if (pre_spin && pre_spin->seq_word && timeout_ms != 0) {
     spun = true;
     const uint64_t now = ipc_ticks();
     const uint32_t us = t_rcv_spin.next_us(now, commpage::host_frequency(), true);
     if (us > 0) {
+      waited_on = pre_spin->port;
+      waited_gen = pre_spin->gen;
+      waited_moves = pre_spin->moves;
       int64_t cap_ns = timeout_ms > 0 ? timeout_ms * 1000000ll : -1;
-      if (ipc_spin_wait(pre_spin_seq_word, pre_spin_seq, us, cap_ns)) t_rcv_spin.on_hit(ipc_ticks());
+      if (ipc_spin_wait(pre_spin->seq_word, pre_spin->seq, us, cap_ns)) t_rcv_spin.on_hit(ipc_ticks());
       else t_rcv_spin.on_miss();
     }
   }
-  // The port (or set) this receiver went to sleep on, once it has: when the name no longer
-  // holds its receive right (moved away, destroyed, or the name freed and taken by another
-  // port meanwhile), or the right has left since, even if it is back under the same name by
-  // now, the receive ends with MACH_RCV_PORT_CHANGED, as XNU's does.
-  uint32_t slept_on = 0, slept_gen = 0, slept_moves = 0;
   while (true) {
     // thread_terminate has interrupted the wait (kTerminateSignal): the thread ends without
     // taking a message, which stays for another receiver, as XNU's aborted wait leaves it.
@@ -1904,11 +1915,11 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
     CopyoutMeta meta{};
     {
       IpcHold h;
-      if (slept_on) {
+      if (waited_on) {
         const Entry* se = entry(name);
-        const Port& sp = g->ports[slept_on];
-        if (!se || se->port != slept_on || !(se->recv || se->pset) || !sp.used || sp.gen != slept_gen ||
-            sp.recv_moves != slept_moves) {
+        const Port& sp = g->ports[waited_on];
+        if (!se || se->port != waited_on || !(se->recv || se->pset) || !sp.used || sp.gen != waited_gen ||
+            sp.recv_moves != waited_moves) {
           if (out_more) *out_more = false;
           return MACH_RCV_PORT_CHANGED;
         }
@@ -1977,13 +1988,15 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
           spun = true;
           spin_us = t_rcv_spin.next_us(ipc_ticks(), commpage::host_frequency(), from_send_rcv);
         }
+        waited_on = e->port;
+        waited_gen = waitp.gen;
+        waited_moves = waitp.recv_moves;
         if (spin_us > 0) {
           spin_word = &waitp.seq;
+          slept_on = 0;
         } else {
           waitp_ptr = &waitp;
           slept_on = e->port;
-          slept_gen = waitp.gen;
-          slept_moves = waitp.recv_moves;
           waitp.waiters.fetch_add(1, std::memory_order_relaxed);
         }
       }
@@ -3921,8 +3934,7 @@ static __attribute__((noinline)) uint64_t serve_kobject_message(trap::Ctx& c, co
 }
 
 uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
-  const std::atomic<uint32_t>* pre_spin_word = nullptr;
-  uint32_t pre_spin_seq = 0;
+  PreSpin pre_spin{};
   bool sent_user_msg = false;
   if (a.options & 1) {
     if (a.send_size > kMaxSendSize) return MACH_SEND_TOO_LARGE;
@@ -3972,8 +3984,11 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
               if (rcv_e && (rcv_e->recv || rcv_e->pset) && rcv_e->port != dest_id) {
                 Port& rp = g->ports[rcv_e->port];
                 if (rp.alive && (rcv_e->pset ? (rp.ready_head == nullptr) : (rp.head == nullptr))) {
-                  pre_spin_word = &rp.seq;
-                  pre_spin_seq = rp.seq.load(std::memory_order_relaxed);
+                  pre_spin.seq_word = &rp.seq;
+                  pre_spin.seq = rp.seq.load(std::memory_order_relaxed);
+                  pre_spin.port = rcv_e->port;
+                  pre_spin.gen = rp.gen;
+                  pre_spin.moves = rp.recv_moves;
                 }
               }
             }
@@ -3997,7 +4012,7 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
     int64_t timeout = (a.options & 0x100) ? static_cast<int64_t>(a.timeout_ms) : -1;
     uint32_t out_size = 0;
     return receive(a.rcv_name, a.options, reinterpret_cast<uint8_t*>(a.buf), a.rcv_size, timeout, &out_size,
-                   nullptr, nullptr, sent_user_msg, pre_spin_word, pre_spin_seq);
+                   nullptr, nullptr, sent_user_msg, pre_spin.seq_word ? &pre_spin : nullptr);
   }
   return MACH_MSG_SUCCESS;
 }
@@ -4081,6 +4096,20 @@ int mk_timer_arm(uint32_t name, uint64_t deadline) {
       // for a second global ipc::g->lock acquisition.
       uint64_t dummy = UINT64_MAX;
       timer_look(e->port, now_abs, &dummy);
+      // Still check whether an already-running timer_main has an overdue cached deadline or
+      // stale monotonic wake bound (e.g. after host suspend), so other armed timers wake promptly.
+      if (g_timer_started && g_timer_next_deadline != UINT64_MAX) {
+        const uint64_t now_mono = mono_now_ns();
+        const uint64_t next_mono =
+            g_timer_next_deadline <= now_abs
+                ? now_mono
+                : saturating_add(now_mono, abs_to_ns(g_timer_next_deadline - now_abs));
+        if (g_timer_next_deadline <= now_abs || g_timer_wake_mono_ns <= now_mono ||
+            saturating_add(next_mono, 1'000'000ull) < g_timer_wake_mono_ns) {
+          g_timer_wake_mono_ns = next_mono;
+          need_kick = true;
+        }
+      }
     } else {
       if (g->ports[e->port].recv_task == g_task) {
         bool listed = g_ntimers == kRebuildTimers;

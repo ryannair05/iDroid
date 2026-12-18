@@ -2113,17 +2113,37 @@ int main(int argc, char** argv) {
     }
     uint64_t elapsed_ms = mono_ms() - t_arm;
     check(fired && elapsed_ms < 160, "partial-suspend skew wakes on CLOCK_MONOTONIC bound");
+    ipc::receive_into(t1, 2 | 0x100 /*RCV_TIMEOUT*/, reinterpret_cast<uint64_t>(drain), sizeof drain, &osz);
+    ipc::receive_into(t2, 2 | 0x100 /*RCV_TIMEOUT*/, reinterpret_cast<uint64_t>(drain), sizeof drain, &osz);
+
+    // Case 3: inline expiry of an already-due timer after suspend still wakes overdue timer A.
+    g_test_abs_time.store(400 * kHz, std::memory_order_release);
+    check(ipc::mk_timer_arm(t1, 460 * kHz) == 0, "arm long timer before suspend (inline case)");
+    usleep(20000);
+    g_test_abs_time.store(520 * kHz, std::memory_order_release);
+    check(ipc::mk_timer_arm(t2, 520 * kHz) == 0, "arm already-due timer inline after suspend");
+    uint32_t sz_b = 0;
+    check(ipc::peek(t2, &sz_b) && sz_b > 0, "already-due timer fires inline");
+    fired = false;
+    for (int w = 0; w < 100; ++w) {
+      uint32_t sz = 0;
+      if (ipc::peek(t1, &sz) && sz > 0) { fired = true; break; }
+      usleep(5000);
+    }
+    check(fired, "inline timer expiry after suspend still wakes overdue timer");
+    ipc::receive_into(t1, 2 | 0x100 /*RCV_TIMEOUT*/, reinterpret_cast<uint64_t>(drain), sizeof drain, &osz);
+    ipc::receive_into(t2, 2 | 0x100 /*RCV_TIMEOUT*/, reinterpret_cast<uint64_t>(drain), sizeof drain, &osz);
     ipc::mk_timer_destroy(t1);
     ipc::mk_timer_destroy(t2);
   }
 
-  // Overflow the timer list. The tail must still fire while it doesn't fit, then
-  // survive a rebuild, including when it is unarmed during that scan.
+  // Overflow the timer list (> 512 armed timers at future deadlines). The tail must still fire
+  // while it doesn't fit, then survive a timer_main rebuild back under the limit.
   {
-    uint32_t timers[258];
+    constexpr int kNTimers = 520;
+    uint32_t timers[kNTimers];
     for (auto& t : timers) t = ipc::mk_timer_create();
-    auto fires = [](uint32_t t) {
-      if (ipc::mk_timer_arm(t, g_test_abs_time.load())) return false;
+    auto recv_timer = [](uint32_t t) {
       uint8_t buf[128];
       trap::Ctx ctx{};
       ipc::MsgArgs m{};
@@ -2134,15 +2154,42 @@ int main(int argc, char** argv) {
       m.timeout_ms = 1000;
       return ipc::mach_msg(ctx, m) == ipc::MACH_MSG_SUCCESS && !ipc::peek(t, nullptr);
     };
-    check(fires(timers[257]) && fires(timers[256]), "timer ports past the list still fire");
-    ipc::mk_timer_destroy(timers[0]);
-    ipc::mk_timer_destroy(timers[1]);
-    check(fires(timers[2]) && fires(timers[257]), "unarmed timer survives timer list rebuild");
-    for (int i = 2; i < 257; ++i) ipc::mk_timer_destroy(timers[i]);
+    const uint64_t kHz = commpage::host_frequency();
+    const uint64_t base = 600 * kHz;
+    g_test_abs_time.store(base, std::memory_order_release);
+    // Arm all 520 timers at future deadlines so g_ntimers overflows past kTimerList (512).
+    // Keep timers[0..517] further out so only the tail (518, 519) fires at base + kHz.
+    for (int i = 0; i < 518; ++i)
+      check(ipc::mk_timer_arm(timers[i], base + 10 * kHz) == 0, "arm future overflow timer");
+    check(ipc::mk_timer_arm(timers[518], base + kHz) == 0, "arm tail overflow timer 518");
+    check(ipc::mk_timer_arm(timers[519], base + kHz) == 0, "arm tail overflow timer 519");
+    // Advance clock past the tail deadline and verify tail timers (past 512) fire via timer_main.
+    g_test_abs_time.store(base + kHz + kHz / 10, std::memory_order_release);
+    check(ipc::mk_timer_arm(timers[0], base + kHz + kHz / 20) == 0, "kick timer_main for overflow");
+    check(recv_timer(timers[519]) && recv_timer(timers[518]), "timer ports past 512-entry list still fire");
+    // Destroy enough timers to drop under 512 and cancel the rest, trigger a rebuild via future
+    // deadline, and verify an unarmed survivor still fires after the rebuild.
+    for (int i = 0; i < 20; ++i) ipc::mk_timer_destroy(timers[i]);
+    for (int i = 20; i < 518; ++i) check(ipc::mk_timer_cancel(timers[i], nullptr) == 0, "cancel armed overflow timer");
+    const uint64_t base2 = 700 * kHz;
+    g_test_abs_time.store(base2, std::memory_order_release);
+    check(ipc::mk_timer_arm(timers[20], base2 + kHz / 50) == 0, "arm timer to trigger rebuild");
+    usleep(30000);
+    g_test_abs_time.store(base2 + kHz / 20, std::memory_order_release);
+    check(recv_timer(timers[20]), "timer fires during list rebuild");
+    check(ipc::mk_timer_arm(timers[519], base2 + kHz / 20 + kHz / 50) == 0, "arm unarmed survivor after rebuild");
+    usleep(30000);
+    g_test_abs_time.store(base2 + kHz / 10, std::memory_order_release);
+    check(recv_timer(timers[519]), "unarmed timer survives timer list rebuild");
+    for (int i = 20; i < 519; ++i) ipc::mk_timer_destroy(timers[i]);
     uint32_t added = ipc::mk_timer_create();
-    check(fires(added) && fires(timers[257]), "new and surviving timers fire after churn");
+    check(ipc::mk_timer_arm(added, base2 + kHz / 10 + kHz / 50) == 0, "arm new timer after churn");
+    check(ipc::mk_timer_arm(timers[519], base2 + kHz / 10 + kHz / 50) == 0, "arm survivor after churn");
+    usleep(30000);
+    g_test_abs_time.store(base2 + kHz / 5, std::memory_order_release);
+    check(recv_timer(added) && recv_timer(timers[519]), "new and surviving timers fire after churn");
     ipc::mk_timer_destroy(added);
-    ipc::mk_timer_destroy(timers[257]);
+    ipc::mk_timer_destroy(timers[519]);
   }
 
   // Destination send-right accounting (p.srights) across mach_msg, kernel_send,
@@ -3039,19 +3086,36 @@ int main(int argc, char** argv) {
       sa.id = msgid;
       check(ipc::mach_msg(ctx, sa) == 0, "port-reuse-queued: send message");
 
-      // Destroy all three referenced ports before the receiver dequeues the message.
+      // Place a recognizable sentinel directly before reply, desc_p, and ool_p in port_free_q,
+      // then cycle temporary semaphores until the sentinel reappears so the immediately following
+      // replacement allocations are guaranteed to occupy the exact recycled slots.
+      uint32_t sentinel = ipc::semaphore_create(0);
+      uint64_t sentinel_key = ipc::kobject_key(sentinel, mig::Kobj::kSemaphore);
+      check(sentinel_key != 0 && ipc::semaphore_destroy(sentinel) == 0,
+            "port-reuse-queued: create and free recycle sentinel");
+
+      // Destroy all three referenced ports right behind the sentinel before the receiver dequeues.
       check(ipc::port_destroy(qt, reply, qpid) == 0, "port-reuse-queued: destroy reply");
       check(ipc::port_destroy(qt, desc_p, qpid) == 0, "port-reuse-queued: destroy desc_p");
       check(ipc::port_destroy(qt, ool_p, qpid) == 0, "port-reuse-queued: destroy ool_p");
 
-      // Push >512 more freed slots into port_free_q so try_alloc_port pops FIFO from the head,
-      // then keep 1500 live replacement ports (which necessarily span past every pre-existing
-      // entry in port_free_q and occupy the exact recycled slots of reply, desc_p, and ool_p).
-      constexpr int kChurn = 600;
-      constexpr int kRepl = 1500;
-      std::vector<uint32_t> churn(kChurn);
-      for (int i = 0; i < kChurn; ++i) churn[i] = ipc::port_allocate(1);
-      for (int i = 0; i < kChurn; ++i) ipc::port_destroy(qt, churn[i], qpid);
+      bool found_sentinel = false;
+      for (int i = 0; i < 65536; ++i) {
+        uint32_t probe = ipc::semaphore_create(0);
+        uint64_t key = ipc::kobject_key(probe, mig::Kobj::kSemaphore);
+        check(key != 0, "port-reuse-queued: temporary semaphore key");
+        const bool match = static_cast<uint32_t>(key) == static_cast<uint32_t>(sentinel_key);
+        check(ipc::semaphore_destroy(probe) == 0, "port-reuse-queued: destroy temporary semaphore");
+        if (match) {
+          found_sentinel = true;
+          break;
+        }
+      }
+      check(found_sentinel, "port-reuse-queued: sentinel slot recycled");
+
+      // Allocate and keep live the next 16 ports (which directly occupy the recycled slots of
+      // reply, desc_p, and ool_p right behind sentinel in the FIFO).
+      constexpr int kRepl = 16;
       std::vector<uint32_t> repl(kRepl);
       for (int i = 0; i < kRepl; ++i) {
         repl[i] = ipc::port_allocate(1);

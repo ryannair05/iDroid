@@ -1671,44 +1671,75 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       if (kind == Kobj::kThread && rq.data_size >= 8) {
         const uint32_t flavor = arg<uint32_t>(rq, 0);
         const uint32_t cnt = arg<uint32_t>(rq, 4);
-        const int32_t tid = thread_host_tid(rq.remote);
-        if (tid > 0 && cnt >= 1 && rq.data_size >= 8 + 4 * cnt) {
-          const int32_t self_tid = static_cast<int32_t>(gettid());
-          if (flavor == 2 || flavor == 10) {
-            // THREAD_TIME_CONSTRAINT(_WITH_PRIORITY)_POLICY: real-time CoreAnimation /
-            // DisplayLink / UIKit animation / audio threads.
-            setpriority(PRIO_PROCESS, static_cast<id_t>(tid), -6);
-            if (tid == self_tid) {
-              const char* base = strrchr(g_exe_path, '/');
-              base = base ? base + 1 : g_exe_path;
-              const bool is_shell = strcmp(base, "SpringBoard") == 0 ||
-                                    strcmp(base, "backboardd") == 0 ||
-                                    strcmp(base, "WindowServer") == 0;
-              static std::atomic<int> rt_pid{0};
-              static std::atomic<int> rt_registered{0};
-              const int cur_pid = static_cast<int>(getpid());
-              if (rt_pid.load(std::memory_order_relaxed) != cur_pid) {
-                rt_pid.store(cur_pid, std::memory_order_relaxed);
-                rt_registered.store(0, std::memory_order_relaxed);
+        const bool have_words = cnt >= 1 && rq.data_size >= 8 + 4 * cnt;
+        bool have_delta = false;
+        bool is_rt = false;
+        int delta = 0;
+        if (flavor == 1) {
+          // THREAD_STANDARD_POLICY: return thread to ordinary scheduling priority.
+          delta = 0;
+          have_delta = true;
+        } else if ((flavor == 2 || flavor == 10) && have_words) {
+          // THREAD_TIME_CONSTRAINT(_WITH_PRIORITY)_POLICY: real-time CoreAnimation /
+          // DisplayLink / UIKit animation / audio threads.
+          delta = -6;
+          have_delta = true;
+          is_rt = true;
+        } else if (flavor == 3 && have_words) {
+          // THREAD_PRECEDENCE_POLICY: importance > 0 indicates elevated scheduling priority.
+          const int32_t importance = arg<int32_t>(rq, 8);
+          delta = importance >= 30 ? -4 : (importance >= 15 ? -2 : 0);
+          have_delta = true;
+        } else if (flavor == 9 && have_words) {
+          // THREAD_QOS_POLICY
+          const uint32_t tier = arg<uint32_t>(rq, 8);
+          if (tier <= 6) {
+            delta = threads::qos_nice_delta_for_tier(tier);
+            have_delta = true;
+          }
+        }
+        if (have_delta) {
+          struct PolicyCtx {
+            int delta;
+            bool is_self;
+          } pctx{delta, false};
+          auto apply = [](int32_t host_tid, int32_t* nice_delta, bool is_self, void* ctx) {
+            auto* p = static_cast<PolicyCtx*>(ctx);
+            p->is_self = is_self;
+            threads::qos_nice_set_delta_for(host_tid, p->delta, nice_delta);
+          };
+          if (thread_with_host(rq.remote, apply, &pctx) && is_rt && pctx.is_self) {
+            const char* base = strrchr(g_exe_path, '/');
+            base = base ? base + 1 : g_exe_path;
+            const bool is_shell = strcmp(base, "SpringBoard") == 0 ||
+                                  strcmp(base, "backboardd") == 0 ||
+                                  strcmp(base, "WindowServer") == 0;
+            // Pack (pid << 32) | count in one atomic so simultaneous first registrations
+            // after fork cannot race and exceed the 6-thread per-process ADPF cap.
+            static std::atomic<uint64_t> rt_state{0};
+            const uint32_t cur_pid = static_cast<uint32_t>(getpid());
+            static thread_local uint32_t t_rt_pid = 0;
+            if (t_rt_pid != cur_pid &&
+                (is_shell || (!proc::is_early_shed_appex(g_exe_path) &&
+                              strstr(g_exe_path, ".app/") != nullptr))) {
+              uint64_t s = rt_state.load(std::memory_order_relaxed);
+              bool reserved = false;
+              while (true) {
+                const uint32_t pid = static_cast<uint32_t>(s >> 32);
+                const uint32_t count = (pid == cur_pid) ? static_cast<uint32_t>(s) : 0u;
+                if (count >= 6u) break;
+                const uint64_t next = (static_cast<uint64_t>(cur_pid) << 32) | (count + 1u);
+                if (rt_state.compare_exchange_weak(s, next, std::memory_order_acq_rel,
+                                                   std::memory_order_relaxed)) {
+                  reserved = true;
+                  break;
+                }
               }
-              static thread_local int t_rt_pid = 0;
-              if (t_rt_pid != cur_pid &&
-                  (is_shell || (!proc::is_early_shed_appex(g_exe_path) &&
-                                strstr(g_exe_path, ".app/") != nullptr)) &&
-                  rt_registered.fetch_add(1, std::memory_order_relaxed) < 6) {
-                t_rt_pid = cur_pid;
-                gpu::frame_thread(is_shell);
-              }
+              t_rt_pid = cur_pid;
+              // Register at ordinary guest rank (compositor=false) so secondary RT threads
+              // never displace backboardd's primary SwapEnd compositor thread in capped sessions.
+              if (reserved) gpu::frame_thread(false);
             }
-          } else if (flavor == 3) {
-            // THREAD_PRECEDENCE_POLICY: importance > 0 indicates elevated scheduling priority.
-            const int32_t importance = arg<int32_t>(rq, 8);
-            if (importance >= 30) setpriority(PRIO_PROCESS, static_cast<id_t>(tid), -4);
-            else if (importance >= 15) setpriority(PRIO_PROCESS, static_cast<id_t>(tid), -2);
-          } else if (flavor == 9 && tid == self_tid) {
-            // THREAD_QOS_POLICY
-            const uint32_t tier = arg<uint32_t>(rq, 8);
-            if (tier >= 1 && tier <= 6) threads::qos_nice_apply(tier);
           }
         }
       }

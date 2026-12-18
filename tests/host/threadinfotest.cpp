@@ -145,6 +145,7 @@ bool get_reclaim_buffer(int, uint64_t*, uint64_t*) { return false; }
 namespace threads {
 int spawn_state(const GuestState&, uint32_t) { return EAGAIN; }
 void qos_nice_apply(uint32_t) {}
+void qos_nice_set_delta_for(int32_t, int, int32_t*) {}
 }  // namespace threads
 
 namespace proc {

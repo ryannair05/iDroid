@@ -796,7 +796,7 @@ void proc_list_add(int i) {
   k.list_pos = static_cast<int16_t>(g_nproc_knotes);
   g_proc_knotes[g_nproc_knotes++] = static_cast<int16_t>(i);
   g_proc_sig_active.store(static_cast<uint32_t>(g_nproc_knotes + g_nsig_knotes),
-                          std::memory_order_release);
+                          std::memory_order_seq_cst);
 }
 
 void proc_list_remove(int i) {
@@ -811,7 +811,7 @@ void proc_list_remove(int i) {
   }
   k.list_pos = -1;
   g_proc_sig_active.store(static_cast<uint32_t>(g_nproc_knotes + g_nsig_knotes),
-                          std::memory_order_release);
+                          std::memory_order_seq_cst);
 }
 
 void sig_list_add(int i) {
@@ -820,7 +820,7 @@ void sig_list_add(int i) {
   k.list_pos = static_cast<int16_t>(g_nsig_knotes);
   g_sig_knotes[g_nsig_knotes++] = static_cast<int16_t>(i);
   g_proc_sig_active.store(static_cast<uint32_t>(g_nproc_knotes + g_nsig_knotes),
-                          std::memory_order_release);
+                          std::memory_order_seq_cst);
 }
 
 void sig_list_remove(int i) {
@@ -835,7 +835,7 @@ void sig_list_remove(int i) {
   }
   k.list_pos = -1;
   g_proc_sig_active.store(static_cast<uint32_t>(g_nproc_knotes + g_nsig_knotes),
-                          std::memory_order_release);
+                          std::memory_order_seq_cst);
 }
 
 inline bool is_fd_filter(int16_t filter) {
@@ -1139,10 +1139,11 @@ void* proc_main(void*) {
   std::atomic<uint32_t>* w = proc::events_word();
   if (!w) return nullptr;
   while (true) {
-    uint32_t seq = w->load();
+    uint32_t seq = w->load(std::memory_order_seq_cst);
     // The parent's observer publishes confirmed exits to this event word.
     // Skip taking g_lock entirely when this process has no EVFILT_PROC/EVFILT_SIGNAL watches.
-    if (g_proc_sig_active.load(std::memory_order_acquire) > 0) {
+    // seq_cst pairs with proc_list_add/sig_list_add publishing before initial state capture.
+    if (g_proc_sig_active.load(std::memory_order_seq_cst) > 0) {
       KevHold h;
       for (int p = 0; p < g_nproc_knotes; ++p) proc_check(g_proc_knotes[p]);
       for (int s = 0; s < g_nsig_knotes; ++s) sig_check(g_sig_knotes[s]);
@@ -1396,11 +1397,10 @@ int apply(int kq, const Kev& c) {
         // (proc::post_signal), so a signal that is masked, ignored or handled still fires it.
         k.kev.flags |= EV_CLEAR;
         k.kev.data = 0;
-        // A watch starts from the posts that already happened, so it does not replay them. The
-        // count and the watch are taken under one lock, so a child's exit cannot slip between
-        // the two steps with its SIGCHLD dropped.
-        k.sig_total = proc::watch_signal(static_cast<int32_t>(c.ident));
+        // Publish to g_proc_sig_active under g_lock before capturing initial count so an
+        // already-running proc_main cannot observe 0 and sleep past a signal posted here.
         sig_list_add(i);
+        k.sig_total = proc::watch_signal(static_cast<int32_t>(c.ident));
         watch_processes();  // this process's watcher consumes the counts under g_lock
         break;
       case EVFILT_USER:
@@ -1410,6 +1410,9 @@ int apply(int kq, const Kev& c) {
         uint32_t execs, forks;
         bool exited;
         int32_t status;
+        // Publish to g_proc_sig_active under g_lock before reading initial process state
+        // (detach_knote rolls back proc_list_add if the target no longer exists).
+        proc_list_add(i);
         if (!proc::event_state(static_cast<int32_t>(c.ident), &execs, &forks, &exited, &status, &k.exit_watch)) {
           detach_knote(i);
           return d::ESRCH_;
@@ -1417,7 +1420,6 @@ int apply(int kq, const Kev& c) {
         k.p_execs = execs;
         k.p_forks = forks;
         k.p_status = status;
-        proc_list_add(i);
         watch_processes();
         if (exited) {
           k.p_pending = NOTE_EXIT;

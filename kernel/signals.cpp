@@ -845,12 +845,16 @@ void set_dispatchqueue_offset(uint64_t off) {
   __atomic_store_n(&g_dispatchqueue_offset, off, __ATOMIC_RELAXED);
 }
 
-int32_t thread_host_tid(uint32_t port) {
-  ThreadHost* th = (port && g_tls_th &&
-                    __atomic_load_n(&g_tls_th->thread_port, __ATOMIC_ACQUIRE) == port)
-                       ? g_tls_th
-                       : live_find(port);
-  return th ? th->host_tid : 0;
+bool thread_with_host(uint32_t port,
+                      void (*fn)(int32_t host_tid, int32_t* nice_delta, bool is_self, void* ctx),
+                      void* ctx) {
+  const uint64_t key = ipc::kobject_key(port, mig::Kobj::kThread);
+  if (!key) return false;
+  RetiredHold h;
+  ThreadHost* th = live_find_key(key);
+  if (!th) return false;
+  fn(th->host_tid, &th->nice_delta, th == g_tls_th, ctx);
+  return true;
 }
 
 int thread_info_port(uint32_t port, int32_t flavor, uint32_t* out, uint32_t* count) {
@@ -1069,6 +1073,7 @@ ThreadHost* thread_prepare() {
   th->can_restart = 0;
   th->thread_port_key = 0;
   th->location_wait = nullptr;
+  th->nice_delta = INT32_MIN;
   g_tls_th = th;
   live_add(th);
   stack_t ss{};
@@ -1098,6 +1103,8 @@ ThreadHost* current_thread() {
   auto* th = reinterpret_cast<ThreadHost*>(sp & ~(ThreadHost::kStackSize - 1));
   return th->magic == ThreadHost::kMagic ? th : nullptr;
 }
+
+ThreadHost* current_thread_tls() { return g_tls_th; }
 
 void log_guest_frames(uint64_t fp) {
   // Frame-pointer walk through guest frames.

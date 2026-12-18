@@ -23,6 +23,7 @@ namespace threads {
 void kevent_request(bool) {}
 void workloop_request(uint64_t, int32_t) {}
 void qos_nice_apply(uint32_t) {}
+void qos_nice_set_delta_for(int32_t, int, int32_t*) {}
 }
 namespace trap {
 void necp_duplicated(int, int, bool, bool) {}
@@ -115,7 +116,9 @@ namespace idroid::gpu {
 void event_port_gone(uint64_t) { fatal("unexpected GPU event"); }
 void frame_thread(bool) {}
 }
-namespace idroid { int32_t thread_host_tid(uint32_t) { return 0; } }
+namespace idroid {
+bool thread_with_host(uint32_t, void (*)(int32_t, int32_t*, bool, void*), void*) { return false; }
+}
 
 namespace {
 namespace p = idroid::proc;
