@@ -63,6 +63,7 @@ uint64_t rewrite_tpidrro(uint64_t addr, uint64_t len);
 // Same as rewrite_tpidrro(), consulting and populating the shared-memory clean-code cache
 // keyed by file identity (dev, ino, mtime, file_off, len) so repeat launches avoid scanning
 // and faulting untouched code pages.
+bool is_immutable_code_path(const char* guest_path);
 bool tpidrro_known_clean(uint64_t dev, uint64_t ino, int64_t mtime_sec, int64_t mtime_nsec,
                          uint64_t file_off, uint64_t len);
 void tpidrro_mark_clean(uint64_t dev, uint64_t ino, int64_t mtime_sec, int64_t mtime_nsec,

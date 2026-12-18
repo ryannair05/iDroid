@@ -92,7 +92,18 @@ bool begin_open_exec();
 void end_open_exec();
 void open_before_fork();
 void open_after_fork(bool child);
-inline std::atomic<bool> g_has_so_linger{false};
+// Shared across all guest processes via shm::alloc in init_status_lock() so a socket with
+// positive SO_LINGER transferred via SCM_RIGHTS or inherited across fork disables fast close.
+inline std::atomic<bool> g_has_so_linger_local{false};
+inline std::atomic<bool>* g_has_so_linger_shm = nullptr;
+inline bool has_so_linger() {
+  const auto* p = g_has_so_linger_shm ? g_has_so_linger_shm : &g_has_so_linger_local;
+  return p->load(std::memory_order_acquire);
+}
+inline void note_so_linger() {
+  auto* p = g_has_so_linger_shm ? g_has_so_linger_shm : &g_has_so_linger_local;
+  p->store(true, std::memory_order_release);
+}
 
 // Serialize close and replacement against file range operations.
 void reset_fd_slots_after_fork();

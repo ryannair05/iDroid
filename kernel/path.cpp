@@ -59,10 +59,11 @@ bool to_host(const char* guest, char* host) {
 constexpr size_t kSharedSysCacheSlots = 2048;
 constexpr size_t kLocalSysCacheSlots = 128;
 struct alignas(64) SysCacheSlot {
-  std::atomic<uint32_t> seq{0};  // even = stable, odd = writer active (lock-free seqlock)
-  uint8_t kind{0};               // 0 = empty, 1 = dir, 2 = symlink
+  std::atomic_flag busy = ATOMIC_FLAG_INIT;  // nonblocking try-lock: zero C++ data-race UB
+  uint8_t kind{0};                           // 0 = empty, 1 = dir, 2 = symlink
   uint16_t klen{0};
   uint16_t tlen{0};
+  uint64_t gen{0};                           // 0 = immutable (macOS sealed), >0 = g_fs_gen version (iOS)
   uint64_t hash{0};
   char key[256];
   char target[256];
@@ -102,37 +103,37 @@ bool is_cacheable_system_prefix(const char* guest, size_t len) {
   return has_prefix(guest, len, "/bin", 4) || has_prefix(guest, len, "/sbin", 5);
 }
 
-bool sys_cache_lookup(const char* key, size_t klen, uint64_t h, uint8_t* kind_out,
-                      char* target_out, size_t* tlen_out) {
-  const SysCacheSlot& slot = g_sys_cache[h & g_sys_cache_mask];
-  const uint32_t s1 = slot.seq.load(std::memory_order_acquire);
-  if (s1 & 1u) return false;
-  const uint8_t kind = slot.kind;
-  const uint16_t sklen = slot.klen;
-  const uint16_t stlen = slot.tlen;
-  const uint64_t shash = slot.hash;
-  if (kind == 0 || shash != h || sklen != klen || klen >= 256) return false;
-  if (memcmp(slot.key, key, klen) != 0) return false;
-  if (kind == 2) {
-    if (stlen >= 256) return false;
-    memcpy(target_out, slot.target, stlen + 1);
+bool sys_cache_lookup(const char* key, size_t klen, uint64_t h, uint64_t expected_gen,
+                      uint8_t* kind_out, char* target_out, size_t* tlen_out) {
+  if (klen >= 256) return false;
+  SysCacheSlot& slot = g_sys_cache[h & g_sys_cache_mask];
+  if (slot.busy.test_and_set(std::memory_order_acquire)) return false;
+  bool hit = false;
+  if (slot.kind != 0 && slot.hash == h && slot.klen == klen &&
+      (slot.gen == 0 || slot.gen == expected_gen) && memcmp(slot.key, key, klen) == 0) {
+    if (slot.kind == 2) {
+      if (slot.tlen < 256) {
+        memcpy(target_out, slot.target, slot.tlen + 1);
+        *kind_out = 2;
+        if (tlen_out) *tlen_out = slot.tlen;
+        hit = true;
+      }
+    } else {
+      *kind_out = slot.kind;
+      hit = true;
+    }
   }
-  std::atomic_thread_fence(std::memory_order_acquire);
-  if (slot.seq.load(std::memory_order_relaxed) != s1) return false;
-  *kind_out = kind;
-  if (kind == 2 && tlen_out) *tlen_out = stlen;
-  return true;
+  slot.busy.clear(std::memory_order_release);
+  return hit;
 }
 
-void sys_cache_insert(const char* key, size_t klen, uint64_t h, uint8_t kind,
+void sys_cache_insert(const char* key, size_t klen, uint64_t h, uint64_t gen, uint8_t kind,
                       const char* target, size_t tlen) {
   if (klen >= 256 || (kind == 2 && tlen >= 256)) return;
   SysCacheSlot& slot = g_sys_cache[h & g_sys_cache_mask];
-  uint32_t s = slot.seq.load(std::memory_order_relaxed);
-  if (s & 1u) return;  // another writer active; skip without spinning
-  if (!slot.seq.compare_exchange_strong(s, s + 1u, std::memory_order_acquire, std::memory_order_relaxed))
-    return;
+  if (slot.busy.test_and_set(std::memory_order_acquire)) return;
   slot.hash = h;
+  slot.gen = gen;
   slot.klen = static_cast<uint16_t>(klen);
   slot.kind = kind;
   memcpy(slot.key, key, klen + 1);
@@ -142,7 +143,7 @@ void sys_cache_insert(const char* key, size_t klen, uint64_t h, uint8_t kind,
   } else {
     slot.tlen = 0;
   }
-  slot.seq.store(s + 2u, std::memory_order_release);
+  slot.busy.clear(std::memory_order_release);
 }
 
 // Per-thread cache of resolved parent directories, invalidated across all guest processes via a
@@ -224,12 +225,17 @@ uint64_t bump_nonzero(std::atomic<uint64_t>& v) {
 
 }  // namespace
 
-size_t sys_cache_bytes() { return sizeof(SysCacheSlot) * kSharedSysCacheSlots; }
+size_t sys_cache_bytes() {
+  return sizeof(SysCacheSlot) * kSharedSysCacheSlots + alignof(SysCacheSlot);
+}
 
 void init_sys_cache(void* shared_mem) {
   if (!shared_mem) return;
-  memset(shared_mem, 0, sys_cache_bytes());
-  g_sys_cache = static_cast<SysCacheSlot*>(shared_mem);
+  const uintptr_t raw = reinterpret_cast<uintptr_t>(shared_mem);
+  const uintptr_t aligned = (raw + alignof(SysCacheSlot) - 1) & ~(alignof(SysCacheSlot) - 1);
+  auto* slots = reinterpret_cast<SysCacheSlot*>(aligned);
+  for (size_t i = 0; i < kSharedSysCacheSlots; ++i) new (&slots[i]) SysCacheSlot();
+  g_sys_cache = slots;
   g_sys_cache_mask = kSharedSysCacheSlots - 1;
 }
 
@@ -362,7 +368,7 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
   bool init_out = true;
   if (!prefixed && !no_link_anywhere && g_fs_gen && guest[0] == '/') {
     pslash = fast_parent_slash(guest, plen);
-    if (pslash > 1 && pslash < kDirCacheMaxPath) {
+    if (pslash > 1 && pslash < kDirCacheMaxPath && !has_prefix(guest, pslash, "/Volumes", 8)) {
       cache_gen = g_fs_gen->load(std::memory_order_acquire);
       phash = fnv1a(guest, pslash);
       can_cache_parent = true;
@@ -435,7 +441,8 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
     saved = olen;
     if (last && !inserted_parent) {
       inserted_parent = true;
-      if (can_cache_parent && prev_is_dir && saved < kDirCacheMaxPath) {
+      if (can_cache_parent && prev_is_dir && saved < kDirCacheMaxPath &&
+          !has_prefix(out, saved, "/Volumes", 8)) {
         dir_cache_insert(guest, pslash, phash, cache_gen, out, saved, static_cast<uint8_t>(links));
       }
     }
@@ -443,15 +450,19 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
     pos = end;
     if (last && !follow_last) break;
     // A lookup that may pass through no link is left to the walk below, which answers it.
-    const bool cacheable = !prefixed && !no_link_anywhere && darwin::is_macos_sealed_guest_path(out) &&
-                           is_cacheable_system_prefix(out, olen);
+    // macOS sealed system paths are immutable (gen == 0); iOS system prefixes are cached
+    // cross-process when g_fs_gen is active so any namespace mutation invalidates them.
+    const bool sealed = darwin::is_macos_sealed_guest_path(out);
+    const uint64_t sys_gen = (!sealed && g_fs_gen) ? g_fs_gen->load(std::memory_order_acquire) : 0;
+    const bool cacheable = !prefixed && !no_link_anywhere && is_cacheable_system_prefix(out, olen) &&
+                           (sealed || sys_gen != 0);
     uint64_t ch = 0;
     ln = 0;
     if (cacheable) {
       ch = fnv1a(out, olen);
       uint8_t ckind = 0;
       size_t clen = 0;
-      if (sys_cache_lookup(out, olen, ch, &ckind, link, &clen)) {
+      if (sys_cache_lookup(out, olen, ch, sys_gen, &ckind, link, &clen)) {
         if (ckind == 1 && !last) {
           prev_is_dir = true;
           continue;
@@ -470,7 +481,7 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
     }
     if (!S_ISLNK(st.st_mode)) {
       prev_is_dir = S_ISDIR(st.st_mode);
-      if (cacheable && !last && prev_is_dir) sys_cache_insert(out, olen, ch, 1, nullptr, 0);
+      if (cacheable && !last && prev_is_dir) sys_cache_insert(out, olen, ch, sys_gen, 1, nullptr, 0);
       if (last && follow_last && st_out && have_st) {
         *st_out = st;
         *have_st = true;
@@ -486,7 +497,7 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
     ln = readlink(tmp, link, sizeof link - 1);
     if (ln <= 0) continue;
     link[ln] = 0;
-    if (cacheable) sys_cache_insert(out, olen, ch, 2, link, static_cast<size_t>(ln));
+    if (cacheable) sys_cache_insert(out, olen, ch, sys_gen, 2, link, static_cast<size_t>(ln));
     goto do_rewrite;
   follow_link:
     prev_is_dir = false;
@@ -550,9 +561,11 @@ bool fast_open_candidate(const char* guest, char* host_out) {
   const uint64_t h = fnv1a(guest, pslash);
   const DirCacheEntry* hit = dir_cache_lookup(guest, pslash, h, gen);
   if (!hit) return false;
-  // Never short-circuit /dev/ paths; special device nodes are intercepted in do_open().
-  if (hit->val_len >= 4 && memcmp(hit->val, "/dev", 4) == 0 &&
-      (hit->val_len == 4 || hit->val[4] == '/'))
+  // Never short-circuit /dev/ or /Volumes/ paths: special devices and disk-image volumes
+  // require do_open() interception and VolumeAccess eject admission checks.
+  if (has_prefix(hit->val, hit->val_len, "/dev", 4) ||
+      has_prefix(hit->val, hit->val_len, "/Volumes", 8) ||
+      has_prefix(guest, pslash, "/Volumes", 8))
     return false;
   const size_t leaf_len = plen - pslash - 1;
   const size_t total = g_root_len + hit->val_len + 1 + leaf_len;

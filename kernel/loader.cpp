@@ -972,13 +972,14 @@ void reset_and_map_shared_cache(const char* guest_dir) {
 namespace {
 
 struct CleanCodeSlot {
-  std::atomic<uint64_t> seq;  // even = stable, odd = writing
-  uint64_t dev;
-  uint64_t ino;
-  int64_t mtime_sec;
-  int64_t mtime_nsec;
-  uint64_t file_off;
-  uint64_t len;
+  std::atomic_flag busy = ATOMIC_FLAG_INIT;
+  bool valid = false;
+  uint64_t dev = 0;
+  uint64_t ino = 0;
+  int64_t mtime_sec = 0;
+  int64_t mtime_nsec = 0;
+  uint64_t file_off = 0;
+  uint64_t len = 0;
 };
 
 constexpr uint32_t kCleanCodeSlots = 2048;  // power of 2, ~112 KiB in SHM
@@ -997,7 +998,18 @@ inline uint32_t clean_code_hash(uint64_t dev, uint64_t ino, uint64_t off, uint64
 
 void init_tpidrro_cache() {
   if (g_clean_code) return;
-  g_clean_code = static_cast<CleanCodeSlot*>(shm::alloc(sizeof(CleanCodeSlot) * kCleanCodeSlots));
+  auto* mem = static_cast<CleanCodeSlot*>(shm::alloc(sizeof(CleanCodeSlot) * kCleanCodeSlots));
+  for (uint32_t i = 0; i < kCleanCodeSlots; ++i) new (&mem[i]) CleanCodeSlot();
+  g_clean_code = mem;
+}
+
+bool is_immutable_code_path(const char* p) {
+  if (!p || p[0] != '/') return false;
+  return strncmp(p, "/System/", 8) == 0 || strncmp(p, "/usr/lib/", 9) == 0 ||
+         strncmp(p, "/usr/libexec/", 13) == 0 || strncmp(p, "/usr/bin/", 9) == 0 ||
+         strncmp(p, "/usr/sbin/", 10) == 0 || strncmp(p, "/bin/", 5) == 0 ||
+         strncmp(p, "/sbin/", 6) == 0 || strncmp(p, "/Applications/", 14) == 0 ||
+         strncmp(p, "/private/preboot/Cryptexes/OS/", 30) == 0;
 }
 
 bool tpidrro_known_clean(uint64_t dev, uint64_t ino, int64_t mtime_sec, int64_t mtime_nsec,
@@ -1005,13 +1017,12 @@ bool tpidrro_known_clean(uint64_t dev, uint64_t ino, int64_t mtime_sec, int64_t 
   if (!g_clean_code || len < 16384 || ino == 0) return false;
   const uint32_t h = clean_code_hash(dev, ino, file_off, len);
   for (uint32_t p = 0; p < 2; ++p) {
-    const CleanCodeSlot& s = g_clean_code[(h + p) & (kCleanCodeSlots - 1)];
-    const uint64_t s1 = s.seq.load(std::memory_order_acquire);
-    if (s1 == 0 || (s1 & 1u)) continue;
-    const bool match = s.dev == dev && s.ino == ino && s.mtime_sec == mtime_sec &&
+    CleanCodeSlot& s = g_clean_code[(h + p) & (kCleanCodeSlots - 1)];
+    if (s.busy.test_and_set(std::memory_order_acquire)) continue;
+    const bool match = s.valid && s.dev == dev && s.ino == ino && s.mtime_sec == mtime_sec &&
                        s.mtime_nsec == mtime_nsec && s.file_off == file_off && s.len == len;
-    std::atomic_thread_fence(std::memory_order_acquire);
-    if (match && s.seq.load(std::memory_order_relaxed) == s1) return true;
+    s.busy.clear(std::memory_order_release);
+    if (match) return true;
   }
   return false;
 }
@@ -1020,23 +1031,23 @@ void tpidrro_mark_clean(uint64_t dev, uint64_t ino, int64_t mtime_sec, int64_t m
                         uint64_t file_off, uint64_t len) {
   if (!g_clean_code || len < 16384 || ino == 0) return;
   const uint32_t h = clean_code_hash(dev, ino, file_off, len);
-  uint32_t idx = h;
-  if (g_clean_code[idx].seq.load(std::memory_order_relaxed) != 0 &&
-      g_clean_code[(h + 1) & (kCleanCodeSlots - 1)].seq.load(std::memory_order_relaxed) == 0) {
-    idx = (h + 1) & (kCleanCodeSlots - 1);
-  }
-  CleanCodeSlot& s = g_clean_code[idx];
-  uint64_t seq = s.seq.load(std::memory_order_relaxed);
-  if (seq & 1u) return;
-  if (!s.seq.compare_exchange_strong(seq, seq + 1, std::memory_order_acquire, std::memory_order_relaxed))
+  for (uint32_t p = 0; p < 2; ++p) {
+    CleanCodeSlot& s = g_clean_code[(h + p) & (kCleanCodeSlots - 1)];
+    if (s.busy.test_and_set(std::memory_order_acquire)) continue;
+    if (p == 0 && s.valid && !(s.dev == dev && s.ino == ino && s.file_off == file_off && s.len == len)) {
+      s.busy.clear(std::memory_order_release);
+      continue;
+    }
+    s.dev = dev;
+    s.ino = ino;
+    s.mtime_sec = mtime_sec;
+    s.mtime_nsec = mtime_nsec;
+    s.file_off = file_off;
+    s.len = len;
+    s.valid = true;
+    s.busy.clear(std::memory_order_release);
     return;
-  s.dev = dev;
-  s.ino = ino;
-  s.mtime_sec = mtime_sec;
-  s.mtime_nsec = mtime_nsec;
-  s.file_off = file_off;
-  s.len = len;
-  s.seq.store(seq + 2, std::memory_order_release);
+  }
 }
 
 uint64_t rewrite_tpidrro(uint64_t addr, uint64_t len) {
@@ -1274,8 +1285,9 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
           mapped = (filesize + host_page - 1) & ~(host_page - 1);
           int prot = to_host_prot(initprot) | (initprot ? PROT_READ : 0);
           const uint64_t scan_bytes = (initprot & 4) ? (filesize & ~3ull) : 0;
+          const bool immutable_bin = is_immutable_code_path(canonical);
           const bool known_clean =
-              (initprot & 4) &&
+              (initprot & 4) && immutable_bin &&
               tpidrro_known_clean(static_cast<uint64_t>(st.st_dev), static_cast<uint64_t>(st.st_ino),
                                   st.st_mtim.tv_sec, st.st_mtim.tv_nsec, base + fileoff, scan_bytes);
           const bool need_write =
@@ -1286,7 +1298,7 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
           if (mapped > filesize) memset(reinterpret_cast<void*>(vmaddr + filesize), 0, mapped - filesize);
           if (initprot & 4) {
             if (!known_clean) {
-              if (rewrite_tpidrro(vmaddr, filesize) == 0) {
+              if (rewrite_tpidrro(vmaddr, filesize) == 0 && immutable_bin) {
                 tpidrro_mark_clean(static_cast<uint64_t>(st.st_dev), static_cast<uint64_t>(st.st_ino),
                                    st.st_mtim.tv_sec, st.st_mtim.tv_nsec, base + fileoff, scan_bytes);
               }

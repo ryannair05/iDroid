@@ -52,8 +52,6 @@
 
 namespace idroid { extern char g_exe_path[1024]; }
 
-extern "C" __attribute__((visibility("hidden"))) uint8_t g_fast_has_necp = 0;
-
 namespace idroid::trap {
 bool net_route_fd(int fd);
 bool net_lo_reconnect(int fd);
@@ -2627,7 +2625,7 @@ Sys socket_linger(int fd, const uint64_t* a, bool get, bool ticks) {
   if (ticks) value.l_linger = (value.l_linger + 99) / 100;
   int r = setsockopt(fd, SOL_SOCKET, SO_LINGER, &value, sizeof value);
   if (r == 0 && value.l_onoff != 0 && value.l_linger > 0)
-    g_has_so_linger.store(true, std::memory_order_relaxed);
+    note_so_linger();
   return host(r);
 }
 
@@ -3640,7 +3638,6 @@ Sys necp_open() {
     desc.state.reset(new (p) NecpState);
     desc.fds.push_back({fd, true});
     was_open = g_has_necp.exchange(true, std::memory_order_acq_rel);
-    __atomic_store_n(&g_fast_has_necp, 1, __ATOMIC_RELEASE);
   }
   if (!was_open) kevent::wake_timers();
   return Sys::ok(static_cast<uint64_t>(fd));
@@ -4091,9 +4088,7 @@ void net_fd_closed(int fd) {
   if (desc->fds.empty()) {
     std::erase_if(g_necp, [](const auto& d) { return d.fds.empty(); });
     stop_unused_route_watch();
-    const bool any = !g_necp.empty();
-    g_has_necp = any;
-    __atomic_store_n(&g_fast_has_necp, any ? 1 : 0, __ATOMIC_RELEASE);
+    g_has_necp = !g_necp.empty();
   }
 }
 
@@ -4161,9 +4156,7 @@ void necp_reset(NecpReset how) {
     });
   }
   std::erase_if(g_necp, [](const auto& d) { return d.fds.empty(); });
-  const bool any = !g_necp.empty();
-  g_has_necp = any;
-  __atomic_store_n(&g_fast_has_necp, any ? 1 : 0, __ATOMIC_RELEASE);
+  g_has_necp = !g_necp.empty();
   if (how != NecpReset::Spawn && have_clients()) {
     start_route_watch();
     refresh_route();

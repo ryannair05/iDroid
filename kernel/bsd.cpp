@@ -79,7 +79,6 @@
 #include "gen/trap_names.inc"
 
 namespace idroid { extern char g_exe_path[1024]; }
-extern "C" __attribute__((visibility("hidden"))) uint32_t g_fast_dev_synth = 0;
 
 namespace idroid::trap {
 
@@ -503,15 +502,10 @@ struct LockedOpen {
 // For an empty slot, serialize the replacement with descriptor delivery.
 template<class F>
 int change_fd(int fd, F change, int src_fd = -1) {
-  if (!g_has_so_linger.load(std::memory_order_relaxed) &&
+  if (!has_so_linger() &&
       g_open_sync_active.load(std::memory_order_acquire) == 0) {
     g_fast_fd_changes.fetch_add(1, std::memory_order_seq_cst);
     if (g_open_sync_active.load(std::memory_order_seq_cst) == 0) {
-      if (memobj::is_internal_fd(fd) || (src_fd >= 0 && memobj::is_internal_fd(src_fd))) {
-        g_fast_fd_changes.fetch_sub(1, std::memory_order_release);
-        errno = EBADF;
-        return -1;
-      }
       int r = change();
       g_fast_fd_changes.fetch_sub(1, std::memory_order_release);
       return r;
@@ -520,10 +514,6 @@ int change_fd(int fd, F change, int src_fd = -1) {
   }
   {
     OpenLockHold hold;
-    if (memobj::is_internal_fd(fd) || (src_fd >= 0 && memobj::is_internal_fd(src_fd))) {
-      errno = EBADF;
-      return -1;
-    }
     for (int pending : g_pending_opens) {
       if (pending == fd || (src_fd >= 0 && pending == src_fd)) {
         errno = EBADF;
@@ -543,17 +533,34 @@ struct VolumePin {
   int fd = -1;  // -1: not under /Volumes (open the path itself); -2: refused, err
   int err = 0;
   char name[path::kMax];
+  bool synced = false;
   explicit VolumePin(const char* host_path) {
-    Hold hold(g_open_lock);
-    fd = trap::pin_volume_path(host_path, name, sizeof name, &err);
-    if (fd >= 0) g_pending_opens.push_back(fd);
+    if (!trap::under_volumes(host_path)) return;
+    // Acquire VolumePlaces before g_open_lock so lock ordering matches clonefileat/
+    // apply_guest_mode (VolumePlaces -> g_open_lock) and never deadlocks with
+    // begin_open_fd_sync() waiting on in-flight fast fd changes.
+    trap::VolumePlaces places(host_path);
+    const bool nested = t_open_lock_depth > 0;
+    if (!nested) begin_open_fd_sync();
+    {
+      OpenLockHold hold;
+      fd = trap::pin_volume_path(host_path, name, sizeof name, &err);
+      if (fd >= 0) {
+        g_pending_opens.push_back(fd);
+        synced = !nested;
+      }
+    }
+    if (fd < 0 && !nested) end_open_fd_sync();
   }
   ~VolumePin() {
     if (fd < 0) return;
     int saved = errno;
-    Hold hold(g_open_lock);
-    std::erase(g_pending_opens, fd);
-    close(fd);
+    {
+      OpenLockHold hold;
+      std::erase(g_pending_opens, fd);
+      close(fd);
+    }
+    if (synced) end_open_fd_sync();
     errno = saved;
   }
   VolumePin(const VolumePin&) = delete;
@@ -954,11 +961,15 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
   bool follow = !(dflags & (d::O_NOFOLLOW_ | d::O_SYMLINK_));
   // Fast 1-syscall path for read-only opens of existing files inside a cached parent directory.
   // Passes O_NOFOLLOW so symlinks (ELOOP) and missing/changed entries (ENOENT/ENOTDIR) fall back
-  // to full path::resolve().
+  // to full path::resolve(). Skip for DiskImageMounter (needs diskimage::opening) and /Volumes
+  // (needs VolumeAccess registration against concurrent ejects).
   if (follow && static_cast<int32_t>(dirfd) == d::AT_FDCWD_ &&
       (dflags & d::O_ACCMODE_) == 0 &&
       !(dflags & (d::O_CREAT_ | d::O_TRUNC_ | d::O_APPEND_ | d::O_EXLOCK_ | d::O_SHLOCK_)) &&
-      !path::has_nofollow_prefix(gpth) && path::fast_open_candidate(gpth, host_path)) {
+      !path::has_nofollow_prefix(gpth) &&
+      strncmp(gpth, "/Volumes", 8) != 0 &&
+      !strstr(g_exe_path, "DiskImageMounter") &&
+      path::fast_open_candidate(gpth, host_path)) {
     if (sandbox::host_path_denied(host_path, false)) return Sys::fail(d::EPERM_);
     const int lflags = d::open_flags_to_linux(dflags, host_path);
     bool may_block_fifo = false;
@@ -1348,7 +1359,6 @@ Sys do_mmap(const uint64_t* a) {
   int64_t off = static_cast<int64_t>(a[5]);
   if (len == 0) return Sys::fail(d::EINVAL_);
   bool anon = flags & d::MAP_ANON_;
-  if (!anon && memobj::is_internal_fd(fd)) return Sys::fail(d::EBADF_);
   bool freshly_allocated = false;
   if (flags & d::MAP_FIXED_) {
     if ((addr & (vm::kPage - 1)) || !vm::range_in_guest(addr, len)) return Sys::fail(d::EINVAL_);
@@ -1394,9 +1404,13 @@ Sys do_mmap(const uint64_t* a) {
     if (meta.is_reg && meta.size > off) {
       uint64_t in_file = static_cast<uint64_t>(meta.size - off);
       const uint64_t bytes = (in_file < len ? in_file : len) & ~3ull;
-      if (!loader::tpidrro_known_clean(meta.dev, meta.ino, meta.mtime_sec, meta.mtime_nsec,
+      char mmap_gpath[path::kMax];
+      const bool immutable = fd_guest_path(fd, mmap_gpath) &&
+                             loader::is_immutable_code_path(mmap_gpath);
+      if (!immutable ||
+          !loader::tpidrro_known_clean(meta.dev, meta.ino, meta.mtime_sec, meta.mtime_nsec,
                                        static_cast<uint64_t>(off), bytes)) {
-        if (loader::rewrite_tpidrro(addr, bytes) == 0) {
+        if (loader::rewrite_tpidrro(addr, bytes) == 0 && immutable) {
           loader::tpidrro_mark_clean(meta.dev, meta.ino, meta.mtime_sec, meta.mtime_nsec,
                                      static_cast<uint64_t>(off), bytes);
         }
@@ -1855,7 +1869,6 @@ std::atomic<size_t> g_dev_synth_count{0};
 
 inline void set_dev_synth_count(size_t n) {
   g_dev_synth_count.store(n, std::memory_order_release);
-  __atomic_store_n(&g_fast_dev_synth, static_cast<uint32_t>(n), __ATOMIC_RELEASE);
 }
 
 DevSynthState* dev_synth_find(int fd) {
@@ -2697,7 +2710,7 @@ bool is_open_receiver(int fd) {
 
 bool is_internal_fd(int fd) {
   return fd == kLogFd || fileport::is_endpoint(fd) || proc::is_image_fd(fd) ||
-         gpu::is_host_pidfd(fd) || memobj::is_internal_fd(fd) || is_open_receiver(fd);
+         gpu::is_host_pidfd(fd) || is_open_receiver(fd);
 }
 
 bool synthetic_device(const char* host_path) {
@@ -2712,6 +2725,7 @@ void init_status_lock() {
   g_status_lock = new (shm::alloc(sizeof(shm::Lock))) shm::Lock();
   g_open_mode_lock = new (shm::alloc(sizeof(shm::Lock))) shm::Lock();
   g_pipe_nosigpipe_ever = new (shm::alloc(sizeof(std::atomic<uint32_t>))) std::atomic<uint32_t>(0);
+  g_has_so_linger_shm = new (shm::alloc(sizeof(std::atomic<bool>))) std::atomic<bool>(false);
   private_fd::set_hooks(&kPrivateFdHooks);
 }
 
@@ -2739,10 +2753,6 @@ int close_guest_slot(int fd) {
     return -1;
   }
   Hold guard(fd_slot(fd));
-  if (memobj::is_internal_fd(fd)) {
-    errno = EBADF;
-    return -1;
-  }
   return change_fd(fd, [&] { return close(fd); });
 }
 
@@ -2752,10 +2762,6 @@ int replace_guest_slot(int from, int to, int flags) {
     return -1;
   }
   Hold guard(fd_slot(to));
-  if (memobj::is_internal_fd(to) || memobj::is_internal_fd(from)) {
-    errno = EBADF;
-    return -1;
-  }
   return change_fd(to, [&] { return flags ? dup3(from, to, flags) : dup2(from, to); }, from);
 }
 
@@ -2985,8 +2991,7 @@ static bool takes_fd(int n) {
 
 Sys bsd(Ctx& c, int n, const uint64_t* a) {
   if (static_cast<int>(a[0]) >= fileport::kPrivate && takes_fd(n) &&
-      (is_open_receiver(a[0]) || gpu::is_host_pidfd(static_cast<int>(a[0])) ||
-       memobj::is_internal_fd(static_cast<int>(a[0]))))
+      (is_open_receiver(a[0]) || gpu::is_host_pidfd(static_cast<int>(a[0]))))
     return Sys::fail(d::EBADF_);
   switch (n) {
     case B_exit: do_exit(static_cast<int>(a[0]));
@@ -3114,8 +3119,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_guarded_close_np:
     case B_close: case B_close_nocancel: {
       int fd = static_cast<int>(a[0]);
-      if (fd == kLogFd || fileport::is_endpoint(fd) || proc::is_image_fd(fd) ||
-          memobj::is_internal_fd(fd))
+      if (fd == kLogFd || fileport::is_endpoint(fd) || proc::is_image_fd(fd))
         return Sys::fail(d::EBADF_);
       if (fd >= 0) {
         if (int err = kevent::fd_closed(fd)) return Sys::fail(err);
@@ -3225,7 +3229,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_dup2: {
       int from = static_cast<int>(a[0]), to = static_cast<int>(a[1]), lo = -1;
       if (to == kLogFd || fileport::is_endpoint(to) || proc::is_image_fd(to) ||
-          gpu::is_host_pidfd(to) || memobj::is_internal_fd(to))
+          gpu::is_host_pidfd(to))
         return Sys::fail(d::EBADF_);
       bool replacing = from != to && to >= 0 && fcntl(from, F_GETFD) >= 0;
       kevent::FdReplacement reserve(replacing ? to : -1);
@@ -3243,7 +3247,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (flags & ~(d::O_CLOEXEC_ | d::O_CLOFORK_)) return Sys::fail(d::EINVAL_);
       if (from == to) return Sys::fail(d::EINVAL_);
       if (to == kLogFd || fileport::is_endpoint(to) || proc::is_image_fd(to) ||
-          gpu::is_host_pidfd(to) || memobj::is_internal_fd(to))
+          gpu::is_host_pidfd(to))
         return Sys::fail(d::EBADF_);
       bool replacing = to >= 0 && fcntl(from, F_GETFD) >= 0;
       kevent::FdReplacement reserve(replacing ? to : -1);
