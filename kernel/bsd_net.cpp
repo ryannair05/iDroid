@@ -52,6 +52,8 @@
 
 namespace idroid { extern char g_exe_path[1024]; }
 
+extern "C" __attribute__((visibility("hidden"))) uint8_t g_fast_has_necp = 0;
+
 namespace idroid::trap {
 bool net_route_fd(int fd);
 bool net_lo_reconnect(int fd);
@@ -986,6 +988,7 @@ struct CtlSocket {
 
 std::mutex g_ctl_lock;
 std::vector<CtlSocket> g_ctl_sockets;
+std::atomic<size_t> g_ctl_count{0};
 std::atomic<bool> g_has_nstat{false};
 
 void set_inert_ctl(int fd, bool v) {
@@ -1010,6 +1013,7 @@ void ctl_register(int fd, int peer) {
     }
   }
   g_ctl_sockets.push_back(CtlSocket{fd, peer, 0, {}, {}, {}});
+  g_ctl_count.store(g_ctl_sockets.size(), std::memory_order_release);
 }
 
 void ctl_connect(int fd, uint32_t ctl_id) {
@@ -1029,6 +1033,7 @@ void ctl_connect(int fd, uint32_t ctl_id) {
 }
 
 void ctl_close(int fd) {
+  if (g_ctl_count.load(std::memory_order_acquire) == 0) return;
   std::lock_guard<std::mutex> lock(g_ctl_lock);
   for (size_t i = 0; i < g_ctl_sockets.size(); ++i) {
     if (g_ctl_sockets[i].fd == fd) {
@@ -1037,6 +1042,7 @@ void ctl_close(int fd) {
       break;
     }
   }
+  g_ctl_count.store(g_ctl_sockets.size(), std::memory_order_release);
   bool any = false;
   for (const auto& s : g_ctl_sockets)
     if (s.ctl_id == kNstatCtlId) { any = true; break; }
@@ -1945,7 +1951,7 @@ int control_to_host(uint64_t addr, uint32_t len, std::vector<uint8_t>& out) {
       for (uint32_t i = 0; i < count; ++i) {
         int fd;
         memcpy(&fd, cdata + 4 * i, 4);
-        if (is_open_receiver(fd)) return d::EBADF_;
+        if (is_internal_fd(fd)) return d::EBADF_;
         if (torch::is_writable_fd(fd)) return d::EPERM_;
         fds.push_back(fd);
       }
@@ -2619,7 +2625,10 @@ Sys socket_linger(int fd, const uint64_t* a, bool get, bool ticks) {
   if (value.l_linger < 0 || value.l_linger > (ticks ? INT16_MAX : INT16_MAX / 100))
     return Sys::fail(d::err(EDOM));
   if (ticks) value.l_linger = (value.l_linger + 99) / 100;
-  return host(setsockopt(fd, SOL_SOCKET, SO_LINGER, &value, sizeof value));
+  int r = setsockopt(fd, SOL_SOCKET, SO_LINGER, &value, sizeof value);
+  if (r == 0 && value.l_onoff != 0 && value.l_linger > 0)
+    g_has_so_linger.store(true, std::memory_order_relaxed);
+  return host(r);
 }
 
 // SO_SNDBUF and SO_RCVBUF. XNU keeps the size asked for, at most kern.ipc.maxsockbuf
@@ -3631,6 +3640,7 @@ Sys necp_open() {
     desc.state.reset(new (p) NecpState);
     desc.fds.push_back({fd, true});
     was_open = g_has_necp.exchange(true, std::memory_order_acq_rel);
+    __atomic_store_n(&g_fast_has_necp, 1, __ATOMIC_RELEASE);
   }
   if (!was_open) kevent::wake_timers();
   return Sys::ok(static_cast<uint64_t>(fd));
@@ -4042,6 +4052,7 @@ bool net_is_internal_fd(int fd) {
     std::lock_guard<std::mutex> lock(g_necp_lock);
     if (fd == g_route_source) return true;
   }
+  if (g_ctl_count.load(std::memory_order_acquire) == 0) return false;
   std::lock_guard<std::mutex> lock(g_ctl_lock);
   for (const auto& s : g_ctl_sockets)
     if (s.peer == fd) return true;
@@ -4080,7 +4091,9 @@ void net_fd_closed(int fd) {
   if (desc->fds.empty()) {
     std::erase_if(g_necp, [](const auto& d) { return d.fds.empty(); });
     stop_unused_route_watch();
-    g_has_necp = !g_necp.empty();
+    const bool any = !g_necp.empty();
+    g_has_necp = any;
+    __atomic_store_n(&g_fast_has_necp, any ? 1 : 0, __ATOMIC_RELEASE);
   }
 }
 
@@ -4125,6 +4138,7 @@ void necp_reset(NecpReset how) {
       for (const auto& s : g_ctl_sockets)
         if (s.peer >= 0) close(s.peer);
       g_ctl_sockets.clear();
+      g_ctl_count.store(0, std::memory_order_release);
       g_has_nstat.store(false, std::memory_order_release);
     }
   }
@@ -4147,7 +4161,9 @@ void necp_reset(NecpReset how) {
     });
   }
   std::erase_if(g_necp, [](const auto& d) { return d.fds.empty(); });
-  g_has_necp = !g_necp.empty();
+  const bool any = !g_necp.empty();
+  g_has_necp = any;
+  __atomic_store_n(&g_fast_has_necp, any ? 1 : 0, __ATOMIC_RELEASE);
   if (how != NecpReset::Spawn && have_clients()) {
     start_route_watch();
     refresh_route();
