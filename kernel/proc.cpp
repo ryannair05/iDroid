@@ -70,6 +70,8 @@ namespace idroid::proc {
 struct ExitWatch {
   ExitWatch* next;
   int32_t owner, target, status;
+  int32_t slot;
+  uint32_t last_execs, last_forks;
 };
 const char* g_guest_env[16];
 bool g_guest_env_all[16];
@@ -195,7 +197,11 @@ struct Proc {
   uint64_t udp_rx_bytes, udp_tx_bytes, udp_rx_packets, udp_tx_packets;
   struct rusage children_ru;      // RUSAGE_CHILDREN: the guest children its wait4 collected (kept
                                   // across exec, as XNU's p_cru; a new process starts with none)
+  uint16_t pid_hash_next;         // 1-based chain in Table::pid_hash (0 = null)
 };
+
+constexpr size_t kPidHash = 2048;
+static_assert((kPidHash & (kPidHash - 1)) == 0);
 
 constexpr int kMaxTweakDaemons = 64;
 // A daemon that crashed this often with tweaks starts without them until the next boot.
@@ -231,6 +237,7 @@ struct Table {
     char name[48];  // the executable's name, as a tweak's filter gives it
     std::atomic<uint32_t> crashes;
   } tweak_daemons[kMaxTweakDaemons];
+  uint16_t pid_hash[kPidHash];    // 1-based bucket heads for O(1) by_pid()
   Proc procs[kMaxProcs];  // a slot stays taken until the process is reaped
   // Host children of pid 1 with no slot: real children whose reservation pid 1 retired
   // after their parent died before publishing them. pid 1 collects each by exact pid and
@@ -281,7 +288,36 @@ int take_task(Proc& p) {
 // Leave a durable record until both IPC and watch retirement complete.
 // The initial process handles teardown while alive. Standalone programs
 // can leave descendants behind when the initial process itself exits.
+inline uint32_t pid_bucket(int32_t pid) {
+  uint32_t u = static_cast<uint32_t>(pid);
+  u ^= u >> 16;
+  u *= 0x7feb352du;
+  u ^= u >> 15;
+  return u & (kPidHash - 1);
+}
+
+void pid_hash_insert(int slot, int32_t pid) {
+  uint32_t b = pid_bucket(pid);
+  g->procs[slot].pid_hash_next = g->pid_hash[b];
+  g->pid_hash[b] = static_cast<uint16_t>(slot + 1);
+}
+
+void pid_hash_remove(int slot, int32_t pid) {
+  uint32_t b = pid_bucket(pid);
+  uint16_t target = static_cast<uint16_t>(slot + 1);
+  uint16_t* link = &g->pid_hash[b];
+  while (*link) {
+    if (*link == target) {
+      *link = g->procs[slot].pid_hash_next;
+      g->procs[slot].pid_hash_next = 0;
+      return;
+    }
+    link = &g->procs[*link - 1].pid_hash_next;
+  }
+}
+
 void retire(Proc& p) {
+  pid_hash_remove(static_cast<int>(&p - g->procs), p.pid);
   p.cleanup_pending = true;
   p.used = false;
 }
@@ -291,6 +327,7 @@ void retire(Proc& p) {
 // both teardown and the last local reader have finished, in either order.
 void release_slot(Proc& p) {
   if (!p.cleanup_pending || !p.task_gone || p.defer_release) return;
+  pid_hash_remove(static_cast<int>(&p - g->procs), p.pid);
   p.used = false;
   for (auto** link = &g->watches; *link;) {
     ExitWatch* w = *link;
@@ -386,8 +423,10 @@ void set_comm(Proc& p, const char* full_path) {
 }
 
 Proc* by_pid(int32_t pid) {
-  for (auto& p : g->procs)
+  for (uint16_t cur = g->pid_hash[pid_bucket(pid)]; cur; cur = g->procs[cur - 1].pid_hash_next) {
+    Proc& p = g->procs[cur - 1];
     if (p.used && p.pid == pid) return &p;
+  }
   return nullptr;
 }
 
@@ -568,6 +607,7 @@ void init_first(int32_t pid) {
   Proc& p = g->procs[0];
   p.used = true;
   p.pid = pid;
+  pid_hash_insert(0, pid);
   p.ppid = 0;
   p.pgid = pid;
   p.sid = pid;
@@ -601,7 +641,7 @@ void post_signal(int32_t pid, int dsig) {
     shm::Hold h(g->lock);
     Proc* p = by_pid(pid);
     if (p && p->sig_watched) {
-      p->sig_posted[dsig]++;
+      __atomic_fetch_add(&p->sig_posted[dsig], 1, __ATOMIC_RELEASE);
       posted = true;
     }
   }
@@ -610,9 +650,10 @@ void post_signal(int32_t pid, int dsig) {
 
 uint32_t signal_posts(int32_t pid, int dsig) {
   if (!g || dsig < 1 || dsig >= 32) return 0;
+  if (pid == self().pid) return __atomic_load_n(&self().sig_posted[dsig], __ATOMIC_ACQUIRE);
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
-  return p ? p->sig_posted[dsig] : 0;
+  return p ? __atomic_load_n(&p->sig_posted[dsig], __ATOMIC_ACQUIRE) : 0;
 }
 
 void set_signal_watched(bool on) {
@@ -695,21 +736,44 @@ void unwatch_exit(ExitWatch* watch) {
 
 bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, int32_t* status,
                  ExitWatch** watch) {
+  if (watch && *watch) {
+    ExitWatch* w = *watch;
+    if (w->slot >= 0 && w->slot < kMaxProcs) {
+      const Proc& p = g->procs[w->slot];
+      if (__atomic_load_n(&p.used, __ATOMIC_ACQUIRE) &&
+          __atomic_load_n(&p.pid, __ATOMIC_ACQUIRE) == pid &&
+          !__atomic_load_n(&p.exited, __ATOMIC_ACQUIRE) &&
+          __atomic_load_n(&p.execs, __ATOMIC_ACQUIRE) == w->last_execs &&
+          __atomic_load_n(&p.forks, __ATOMIC_ACQUIRE) == w->last_forks) {
+        *execs = w->last_execs;
+        *forks = w->last_forks;
+        *exited = false;
+        *status = 0;
+        return true;
+      }
+    }
+  }
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
   if (!p) {
     if (watch && *watch) {
       *status = (*watch)->status;
+      (*watch)->slot = -1;
       // The watch snapshot and the slot are handed over under this lock.
       for (const auto& retired : g->procs)
         if (retired.cleanup_pending && retired.pid == pid) { *status = retired.status; break; }
     }
     return false;
   }
+  const int32_t slot = static_cast<int32_t>(p - g->procs);
   if (watch && !*watch) {
     *watch = shm::make<ExitWatch>();
-    **watch = {g->watches, self().pid, pid, p->status};
+    **watch = {g->watches, self().pid, pid, p->status, slot, p->execs, p->forks};
     g->watches = *watch;
+  } else if (watch && *watch) {
+    (*watch)->slot = slot;
+    (*watch)->last_execs = p->execs;
+    (*watch)->last_forks = p->forks;
   }
   *execs = p->execs;
   *forks = p->forks;
@@ -1147,7 +1211,7 @@ void exec_image(const char* path_in, const char* invoked_path, const char* const
 // is gone, and libdispatch ends on a breakpoint of its own then, so that the log showed that crash
 // in place of the process's own end, or the parent was told of a signal for an exit. On XNU none
 // of them gets back to its program once exit() has begun.
-static std::atomic<int> g_ending{0};
+std::atomic<int> g_ending{0};
 
 // The process type of this process's spawn (psa_apptype & POSIX_SPAWN_PROC_TYPE_MASK, 0x0f00):
 // 0x100 an app, 0x200 an app that launched in the background (TAL), 0x300 to 0x700 daemons and
@@ -1156,7 +1220,7 @@ static uint32_t g_proc_type = 0;
 
 bool spawned_as_app() { return g_proc_type == 0x100 || g_proc_type == 0x200; }
 
-void stay_if_ending() {
+void stay_if_ending_slow() {
   const int by = g_ending.load(std::memory_order_acquire);
   if (by == 0 || by == gettid()) return;
   while (true) pause();  // (until the host ends the process)
@@ -2165,6 +2229,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     memset(static_cast<void*>(&p), 0, sizeof p);
     p.used = true;
     p.pid = pid;
+    pid_hash_insert(pslot, pid);
     p.ppid = self().pid;
     p.parent_slot = g_self;
     p.pgid = self().pgid ? self().pgid : kProcessGroup;
@@ -2427,6 +2492,7 @@ trap::Sys fork() {
     memset(static_cast<void*>(&p), 0, sizeof p);
     p.used = true;
     p.pid = pid;
+    pid_hash_insert(pslot, pid);
     p.ppid = self().pid;
     p.parent_slot = g_self;
     p.pgid = self().pgid ? self().pgid : kProcessGroup;

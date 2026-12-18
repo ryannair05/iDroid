@@ -586,9 +586,11 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
     auto it = g_blocks.find(in[0]);
     if (it != g_blocks.end()) {
       if (g_window) {
-        mmap(reinterpret_cast<void*>(g_window + it->first), it->second, PROT_NONE,
+        const uint64_t lo = g_window + it->first;
+        const uint64_t sz = it->second;
+        mmap(reinterpret_cast<void*>(lo), sz, PROT_NONE,
              MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
-        memobj::bump_maps_gen();
+        memobj::bump_maps_gen(lo, lo + sz);
       }
       g_blocks.erase(it);
     }
@@ -641,7 +643,7 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
     // Children reset their GPU window immediately after fork(); skip copying GPU PTEs.
     madvise(reinterpret_cast<void*>(g_window + rp.map_offset), rp.map_size, MADV_DONTFORK);
     g_blocks[rp.map_offset] = rp.map_size;
-    memobj::bump_maps_gen();
+    memobj::bump_maps_gen(g_window + rp.map_offset, g_window + rp.map_offset + rp.map_size);
   }
   return 0;
 }

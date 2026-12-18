@@ -1792,14 +1792,82 @@ uint32_t ready_port(uint32_t name, bool* bad) {
   return g->ports[e->port].head ? e->port : 0;
 }
 
+inline uint64_t ipc_ticks() {
+  uint64_t t;
+  asm volatile("mrs %0, cntvct_el0" : "=r"(t));
+  return t;
+}
+
+struct AdaptiveSpin {
+  uint32_t budget_us = 0;
+  uint32_t cooldown = 0;
+  uint64_t last_hit = 0;
+
+  uint32_t next_us(uint64_t now, uint64_t freq, bool hint) {
+    if (budget_us > 0) {
+      if (now - last_hit < freq / 1000) return budget_us;  // 1 ms burst window
+      budget_us = 0;
+    }
+    if (cooldown > 0) {
+      --cooldown;
+      return 0;
+    }
+    if (hint) return 4;
+    return (last_hit != 0 && now - last_hit < freq / 2000) ? 4 : 0;
+  }
+
+  void on_hit(uint64_t now) {
+    last_hit = now;
+    cooldown = 0;
+    budget_us = budget_us < 4 ? 4 : (budget_us * 2 < 24 ? budget_us * 2 : 24);
+  }
+
+  void on_miss() {
+    budget_us = 0;
+    cooldown = 3;
+  }
+};
+
+inline bool ipc_spin_wait(const std::atomic<uint32_t>* seq_word, uint32_t expect,
+                          uint32_t spin_us, int64_t max_ns) {
+  const uint64_t freq = commpage::host_frequency();
+  uint64_t limit = (freq * spin_us) / 1000000ull;
+  if (max_ns >= 0) {
+    uint64_t cap = (static_cast<uint64_t>(max_ns) * freq) / 1000000000ull;
+    if (cap < limit) limit = cap;
+  }
+  if (limit == 0) return seq_word->load(std::memory_order_acquire) != expect;
+  const uint64_t t0 = ipc_ticks();
+  uint64_t t = t0;
+  while (seq_word->load(std::memory_order_acquire) == expect && t - t0 < limit) {
+    asm volatile("yield");
+    t = ipc_ticks();
+  }
+  return seq_word->load(std::memory_order_acquire) != expect;
+}
+
 uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, int64_t timeout_ms,
-                 uint32_t* out_size, uint32_t* out_member = nullptr, bool* out_more = nullptr) {
+                 uint32_t* out_size, uint32_t* out_member = nullptr, bool* out_more = nullptr,
+                 bool from_send_rcv = false, const std::atomic<uint32_t>* pre_spin_seq_word = nullptr,
+                 uint32_t pre_spin_seq = 0) {
+  static thread_local AdaptiveSpin t_rcv_spin;
   struct timespec deadline{};
   if (timeout_ms > 0) {
     clock_gettime(CLOCK_MONOTONIC, &deadline);
     deadline.tv_sec += timeout_ms / 1000;
     deadline.tv_nsec += (timeout_ms % 1000) * 1000000;
     if (deadline.tv_nsec >= 1000000000) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000; }
+  }
+  bool spun = false;
+  if (pre_spin_seq_word && timeout_ms != 0) {
+    spun = true;
+    const uint64_t now = ipc_ticks();
+    const uint32_t us = t_rcv_spin.next_us(now, commpage::host_frequency(), true);
+    if (us > 0) {
+      int64_t cap_ns = timeout_ms > 0 ? timeout_ms * 1000000ll : -1;
+      if (ipc_spin_wait(pre_spin_seq_word, pre_spin_seq, us, cap_ns)) t_rcv_spin.on_hit(ipc_ticks());
+      else t_rcv_spin.on_miss();
+    }
   }
   // The port (or set) this receiver went to sleep on, once it has: when the name no longer
   // holds its receive right (moved away, destroyed, or the name freed and taken by another
@@ -1817,7 +1885,9 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
       return MACH_RCV_INTERRUPTED;
     }
     uint32_t seq = 0;
+    uint32_t spin_us = 0;
     Port* waitp_ptr = nullptr;
+    const std::atomic<uint32_t>* spin_word = nullptr;
     Msg* got = nullptr;
     CopyoutMeta meta{};
     {
@@ -1890,21 +1960,42 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
         if (out_more) *out_more = false;
         if (!waitp.alive && !e->pset) return MACH_RCV_PORT_DIED;
         if (timeout_ms == 0) return MACH_RCV_TIMED_OUT;
-        waitp_ptr = &waitp;
-        slept_on = e->port;
-        slept_gen = waitp.gen;
-        slept_moves = waitp.recv_moves;
         seq = waitp.seq.load(std::memory_order_relaxed);
-        waitp.waiters.fetch_add(1, std::memory_order_relaxed);
+        if (!spun) {
+          spun = true;
+          spin_us = t_rcv_spin.next_us(ipc_ticks(), commpage::host_frequency(), from_send_rcv);
+        }
+        if (spin_us > 0) {
+          spin_word = &waitp.seq;
+        } else {
+          waitp_ptr = &waitp;
+          slept_on = e->port;
+          slept_gen = waitp.gen;
+          slept_moves = waitp.recv_moves;
+          waitp.waiters.fetch_add(1, std::memory_order_relaxed);
+        }
       }
     }
     if (got) {
+      t_rcv_spin.last_hit = ipc_ticks();
       finish_copyout_msg(got, meta, buf, options);
       if (meta.io_interest) {
         IpcHold h;
         activate_io_interest(meta.io_interest);
       }
       return MACH_MSG_SUCCESS;
+    }
+    if (spin_word) {
+      int64_t cap_ns = -1;
+      if (timeout_ms > 0) {
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        cap_ns = (deadline.tv_sec - now.tv_sec) * 1000000000ll + (deadline.tv_nsec - now.tv_nsec);
+        if (cap_ns <= 0) continue;
+      }
+      if (ipc_spin_wait(spin_word, seq, spin_us, cap_ns)) t_rcv_spin.on_hit(ipc_ticks());
+      else t_rcv_spin.on_miss();
+      continue;
     }
     int64_t left = -1;
     if (timeout_ms > 0) {
@@ -2659,11 +2750,14 @@ uint64_t semaphore_wait(uint32_t name, int64_t timeout_ns, std::optional<uint32_
   // the semaphore may be destroyed, by the very thread that signaled it, and its name gone.
   // The port's slot keeps the count and the broadcasts until it is allocated again, which its
   // generation tells.
+  static thread_local AdaptiveSpin t_sem_spin;
   Port* p = nullptr;
   uint32_t port_gen = 0, broadcast = 0;
   bool interrupted = false;
+  bool spun = false;
   while (true) {
     uint32_t seq;
+    uint32_t spin_us = 0;
     int64_t left = -1;
     {
       IpcHold h;
@@ -2687,16 +2781,31 @@ uint64_t semaphore_wait(uint32_t name, int64_t timeout_ns, std::optional<uint32_
       } else if (p->gen != port_gen) {
         return 37;  // KERN_TERMINATED
       }
-      if (p->seqno != broadcast) return 0;
+      if (p->seqno != broadcast) {
+        t_sem_spin.last_hit = ipc_ticks();
+        return 0;
+      }
       if (p->kobj_data) {
         --p->kobj_data;
+        t_sem_spin.last_hit = ipc_ticks();
         return 0;
       }
       if (!p->used || !p->alive) return 37;  // KERN_TERMINATED: destroyed, and no signal for this one
       if (interrupted) return 14;  // KERN_ABORTED: the wake before it was for another waiter
       if (timeout_ns >= 0 && (left = deadline - now()) <= 0) return 49;
       seq = p->seq.load(std::memory_order_relaxed);
-      p->waiters.fetch_add(1, std::memory_order_relaxed);
+      if (!spun && timeout_ns != 0) {
+        spun = true;
+        spin_us = t_sem_spin.next_us(ipc_ticks(), commpage::host_frequency(), signal_name.has_value());
+      }
+      if (spin_us == 0) {
+        p->waiters.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+    if (spin_us > 0) {
+      if (ipc_spin_wait(&p->seq, seq, spin_us, left)) t_sem_spin.on_hit(ipc_ticks());
+      else t_sem_spin.on_miss();
+      continue;
     }
     shm::wait(&p->seq, seq, left, &interrupted);
     p->waiters.fetch_sub(1, std::memory_order_relaxed);
@@ -3805,6 +3914,9 @@ static __attribute__((noinline)) uint64_t serve_kobject_message(trap::Ctx& c, co
 }
 
 uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
+  const std::atomic<uint32_t>* pre_spin_word = nullptr;
+  uint32_t pre_spin_seq = 0;
+  bool sent_user_msg = false;
   if (a.options & 1) {
     if (a.send_size > kMaxSendSize) return MACH_SEND_TOO_LARGE;
     uint8_t* buf = reinterpret_cast<uint8_t*>(a.buf);
@@ -3845,7 +3957,21 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
               m->dest_send_port = dest_id;
               m->dest_send_gen = dest_gen;
             }
+            // For synchronous send+receive RPCs, snapshot the reply port's sequence word
+            // under this same IpcHold so receive() can spin for the reply without a
+            // redundant IpcHold round-trip while the server is still handling the request.
+            if ((a.options & 2) && a.rcv_name) {
+              Entry* rcv_e = entry(a.rcv_name);
+              if (rcv_e && (rcv_e->recv || rcv_e->pset) && rcv_e->port != dest_id) {
+                Port& rp = g->ports[rcv_e->port];
+                if (rp.alive && (rcv_e->pset ? (rp.ready_head == nullptr) : (rp.head == nullptr))) {
+                  pre_spin_word = &rp.seq;
+                  pre_spin_seq = rp.seq.load(std::memory_order_relaxed);
+                }
+              }
+            }
             enqueue(dest_id, m);
+            sent_user_msg = true;
           } else {
             release_right(dest_id, dest_gen, right);
           }
@@ -3863,7 +3989,8 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
   if (a.options & 2) {
     int64_t timeout = (a.options & 0x100) ? static_cast<int64_t>(a.timeout_ms) : -1;
     uint32_t out_size = 0;
-    return receive(a.rcv_name, a.options, reinterpret_cast<uint8_t*>(a.buf), a.rcv_size, timeout, &out_size);
+    return receive(a.rcv_name, a.options, reinterpret_cast<uint8_t*>(a.buf), a.rcv_size, timeout, &out_size,
+                   nullptr, nullptr, sent_user_msg, pre_spin_word, pre_spin_seq);
   }
   return MACH_MSG_SUCCESS;
 }

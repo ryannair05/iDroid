@@ -3,6 +3,7 @@
 // Guest processes: one host process each. The process table lives in the shared arena;
 // guest pids are this kernel's own (launchd is 1), mapped to host pids.
 #pragma once
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
@@ -82,7 +83,12 @@ void on_exit(int status);
 void note_tweak_culprit(const char* dylib_name, bool from_backtrace);
 
 // Does not return on a thread of a process that another of its threads is ending.
-void stay_if_ending();
+extern std::atomic<int> g_ending;
+[[gnu::noinline]] void stay_if_ending_slow();
+inline void stay_if_ending() {
+  if (__builtin_expect(g_ending.load(std::memory_order_acquire) != 0, 0))
+    stay_if_ending_slow();
+}
 
 trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a);
 // Whether this process was spawned as an app: the process type of its spawn attributes

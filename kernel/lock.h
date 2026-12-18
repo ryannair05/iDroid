@@ -32,6 +32,15 @@ class Lock {
 
  private:
   __attribute__((noinline)) void lock_slow(int c) {
+    // Brief micro-spin for short critical sections before entering FUTEX_WAIT_PRIVATE.
+    for (int i = 0; i < 16; ++i) {
+      asm volatile("yield");
+      int zero = 0;
+      if (s_.load(std::memory_order_relaxed) == 0 &&
+          s_.compare_exchange_weak(zero, 1, std::memory_order_acquire, std::memory_order_relaxed)) {
+        return;
+      }
+    }
     // Preserve host errno across contended futex waits so callers in syscall helpers never see EAGAIN/EINTR.
     const int saved_errno = errno;
     if (c != 2) c = s_.exchange(2, std::memory_order_acquire);
