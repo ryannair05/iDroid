@@ -1167,6 +1167,16 @@ void test_lane_never_evicted_by_queues_and_touch_boost() {
   lane_hint.report(4000000, 8000000, true, true);
   check(burst.sets == 1 && burst_has(burst.set_to.back(), 450),
         "a fresh placement snapshot with a new rvg-lane-* updates the session immediately");
+
+  // Spawning an unrelated compile worker must NOT let previously excluded older lanes
+  // (300..316) displace retained newer lanes or trigger a spurious setThreads call.
+  const int sets_before_compile = burst.sets;
+  burst.now += 2100000000;
+  snap.push_back({460, "rvg-compile-0"});
+  lane_hint.offer_threads(snap);
+  lane_hint.report(4000000, 8000000, true, true);
+  check(burst.sets == sets_before_compile,
+        "an unrelated compile worker does not let capped-out older lanes evict newer retained lanes");
 }
 
 void test_api35_power_efficiency_and_work_duration2() {
@@ -1223,10 +1233,16 @@ void test_api35_power_efficiency_and_work_duration2() {
     check(power_eff_calls.size() == 2 && !power_eff_calls[0].second && !power_eff_calls[1].second,
           "setPreferPowerEfficiency(false) is applied to both host and guest sessions");
     check(report2_calls.size() == 2 &&
-              report2_calls[0].wd.gpu == 4000000 && report2_calls[0].wd.cpu == 4000000 &&
+              report2_calls[0].wd.gpu == 0 && report2_calls[0].wd.cpu == 4000000 &&
               report2_calls[1].wd.gpu == 0 && report2_calls[1].wd.cpu == 4000000,
-          "reportActualWorkDuration2 reports CPU+GPU on host session and CPU-only on guest session");
+          "reportActualWorkDuration2 reports CPU duration and leaves unmeasured GPU duration 0");
     check(fake.reports.empty(), "legacy reportActualWorkDuration is skipped when report2 succeeds");
+
+    hint.touch_boost();
+    check(fake.workload_increases.size() == 2 &&
+              fake.workload_increases[0].cpu && fake.workload_increases[0].gpu &&
+              fake.workload_increases[1].cpu && !fake.workload_increases[1].gpu,
+          "touch_boost notifies predictive CPU+GPU workload increase on host and CPU-only on guest");
 
     fail_report2 = true;
     fake.now += 10000000;

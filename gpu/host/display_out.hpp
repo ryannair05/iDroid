@@ -513,6 +513,11 @@ class DisplayOut {
           if (n > 0) say_("the display: incomplete release packet");
           break;
         }
+        if (p.magic == kDisplayTouchBoost) {
+          if (fence >= 0) close(fence);
+          if (auto cb = touch_boost_cb_.load(std::memory_order_acquire)) cb(touch_boost_ctx_);
+          continue;
+        }
         std::lock_guard<std::mutex> hold(lock_);
         if (released) {
           auto it = held_.find(p.a);
@@ -556,8 +561,6 @@ class DisplayOut {
           showing_ = showing;
           hidden_by_app_ = DisplayGate::is_hidden_showing(compatible, showing, p.d, kDisplayShowingHidden);
           sync_gate_locked();
-        } else if (p.magic == kDisplayTouchBoost) {
-          if (auto cb = touch_boost_cb_.load(std::memory_order_acquire)) cb(touch_boost_ctx_);
         } else if (p.magic == kDisplayRefresh) {
           int64_t period_ns = 0;
           if (display_parse_refresh_packet(&p, &period_ns) &&

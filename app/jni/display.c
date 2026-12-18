@@ -1685,11 +1685,26 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_touchBoostNative(JNIEnv
                                                memory_order_acq_rel, memory_order_relaxed)) {
     return;
   }
-  pthread_mutex_lock(&g_hint_lock);
-  if (g_hint_session && g_hint_notify_workload) {
-    g_hint_notify_workload(g_hint_session, true, true, "idroid-touch");
+  // Best-effort non-blocking hint on the UI thread: never stall ACTION_DOWN on a slow Binder call.
+  if (pthread_mutex_trylock(&g_hint_lock) == 0) {
+    if (g_hint_session) {
+      if (g_hint_notify_workload) {
+        g_hint_notify_workload(g_hint_session, true, true, "idroid-touch");
+      } else {
+        int64_t boost_ns = (g_hint_applied_ns > 0 ? g_hint_applied_ns : 8333333LL) * 2;
+        int reported = 0;
+        if (g_hint_report_work2 && g_work_duration) {
+          g_work_duration_set_start(g_work_duration, now > boost_ns ? now - boost_ns : 1);
+          g_work_duration_set_total(g_work_duration, boost_ns);
+          g_work_duration_set_cpu(g_work_duration, boost_ns);
+          g_work_duration_set_gpu(g_work_duration, 0);
+          reported = g_hint_report_work2(g_hint_session, g_work_duration) == 0;
+        }
+        if (!reported && g_hint_report_work) g_hint_report_work(g_hint_session, boost_ns);
+      }
+    }
+    pthread_mutex_unlock(&g_hint_lock);
   }
-  pthread_mutex_unlock(&g_hint_lock);
   pthread_mutex_lock(&g_client_lock);
   if (g_client >= 0) {
     struct DisplayPacket p = {kDisplayTouchBoost, 0, 0, 0, 0};

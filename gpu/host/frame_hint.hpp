@@ -278,12 +278,12 @@ class FrameHint {
     if (session_) {
       if (resume && seams_.notify_workload_increase)
         seams_.notify_workload_increase(session_, true, true, "idroid-resume");
-      report_session(session_, start_ns, reported_ns, /*include_gpu=*/true);
+      report_session(session_, start_ns, reported_ns);
     }
     if (guest_session_) {
       if (resume && seams_.notify_workload_increase)
         seams_.notify_workload_increase(guest_session_, true, false, "idroid-resume");
-      report_session(guest_session_, start_ns, reported_ns, /*include_gpu=*/false);
+      report_session(guest_session_, start_ns, reported_ns);
     }
     note(now, actual_ns, drawn);
   }
@@ -301,12 +301,12 @@ class FrameHint {
     if (session_) {
       if (seams_.notify_workload_increase)
         seams_.notify_workload_increase(session_, true, true, "idroid-touch");
-      report_session(session_, start_ns, boost_ns, /*include_gpu=*/true);
+      report_session(session_, start_ns, boost_ns);
     }
     if (guest_session_) {
       if (seams_.notify_workload_increase)
         seams_.notify_workload_increase(guest_session_, true, false, "idroid-touch");
-      report_session(guest_session_, start_ns, boost_ns, /*include_gpu=*/false);
+      report_session(guest_session_, start_ns, boost_ns);
     }
   }
 
@@ -505,7 +505,7 @@ class FrameHint {
   // of a tier can replace a lower tier without displacing a peer.
   std::vector<int32_t> preferred(const std::vector<ClassifiedThread>& classified) const {
     std::vector<int32_t> held_window, fresh_window, held_frame, fresh_frame, held_vgpu,
-        fresh_vgpu, fresh_lane, held_lane, fresh_queue, held_queue, held_host, fresh_host;
+        fresh_vgpu, lanes, queues, held_host, fresh_host;
     std::vector<int32_t> chosen;
     for (const ClassifiedThread& entry : classified) {
       if (entry.is_self) {
@@ -525,12 +525,13 @@ class FrameHint {
           list = held ? &held_vgpu : &fresh_vgpu;
           break;
         case ThreadKind::kVgpuLane:
-          // Prefer newly created lane workers ahead of stale ones, without ever evicting kVgpu.
-          list = held ? &held_lane : &fresh_lane;
+          // Rank lanes strictly newest-TID-first across the entire tier so capped-out older
+          // lanes can never displace retained newer lanes on unrelated roster changes.
+          list = &lanes;
           break;
         case ThreadKind::kVgpuQueue:
-          // Prefer newly created per-app queues (active foreground app) ahead of stale background queues.
-          list = held ? &held_queue : &fresh_queue;
+          // Rank per-app queues strictly newest-TID-first across the entire tier.
+          list = &queues;
           break;
         case ThreadKind::kLibrary:
           continue;
@@ -540,20 +541,18 @@ class FrameHint {
       }
       list->push_back(entry.tid);
     }
-    std::reverse(fresh_lane.begin(), fresh_lane.end());
-    std::reverse(held_lane.begin(), held_lane.end());
-    std::reverse(fresh_queue.begin(), fresh_queue.end());
-    std::reverse(held_queue.begin(), held_queue.end());
+    std::reverse(lanes.begin(), lanes.end());
+    std::reverse(queues.begin(), queues.end());
     for (const auto* list : {&held_window, &fresh_window, &held_frame, &fresh_frame, &held_vgpu,
-                             &fresh_vgpu, &fresh_lane, &held_lane, &fresh_queue, &held_queue,
-                             &held_host, &fresh_host})
+                             &fresh_vgpu, &lanes, &queues, &held_host, &fresh_host})
       chosen.insert(chosen.end(), list->begin(), list->end());
     return chosen;
   }
 
-  // Reports CPU + GPU breakdown via API 35+ reportActualWorkDuration2 when available so
-  // PowerHAL scales Adreno/Mali GPU clocks alongside CPU; falls back cleanly to API 33 report.
-  void report_session(void* session, int64_t start_ns, int64_t reported_ns, bool include_gpu) {
+  // Reports actual work duration via API 35+ reportActualWorkDuration2 when available.
+  // GPU execution time is not measured separately here, so actualGpuDurationNanos is left 0
+  // (NDK's unmeasured sentinel) and predictive GPU boosts use notifyWorkloadIncrease instead.
+  void report_session(void* session, int64_t start_ns, int64_t reported_ns) {
     if (seams_.report2 && seams_.work_duration_create && seams_.work_duration_set_start &&
         seams_.work_duration_set_total && seams_.work_duration_set_cpu && seams_.work_duration_set_gpu) {
       if (!work_duration_) work_duration_ = seams_.work_duration_create();
@@ -561,7 +560,7 @@ class FrameHint {
         seams_.work_duration_set_start(work_duration_, start_ns > 0 ? start_ns : 1);
         seams_.work_duration_set_total(work_duration_, reported_ns);
         seams_.work_duration_set_cpu(work_duration_, reported_ns);
-        seams_.work_duration_set_gpu(work_duration_, include_gpu ? reported_ns : 0);
+        seams_.work_duration_set_gpu(work_duration_, 0);
         if (seams_.report2(session, work_duration_) == 0) return;
       }
     }
