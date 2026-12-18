@@ -51,7 +51,22 @@
 #define LINUX_FUTEX_WAKE         1
 #define LINUX_FUTEX_WAIT_PRIVATE 128
 #define LINUX_FUTEX_WAKE_PRIVATE 129
+#define IDROID_LOG_FD            1000
 #define IDROID_PRIVATE_FD_LO     2000
+
+// Clear Carry (bit 29) in NZCV without disturbing N, Z, or V (matches trap.cpp).
+.macro FAST_CLEAR_CARRY
+    mrs  x15, nzcv
+    bic  x15, x15, #(1 << 29)
+    msr  nzcv, x15
+.endm
+
+// Set Carry (bit 29) in NZCV without disturbing N, Z, or V (matches trap.cpp).
+.macro FAST_SET_CARRY
+    mrs  x15, nzcv
+    orr  x15, x15, #(1 << 29)
+    msr  nzcv, x15
+.endm
 
 // Check whether process exit, pending suspend, autoreap, or guest signal requires the slow path.
 // Clobbers only x15 and x16; preserves NZCV and all guest registers.
@@ -288,7 +303,7 @@ idroid_fast_svc_entry:
     ldr  x8, [x17, #TH_LEAF_X8]
     mov  x0, #0
     mov  x1, #0
-    cmn  xzr, xzr                       // Carry = 0 (BSD success)
+    FAST_CLEAR_CARRY
     FAST_PARK_IF_ENDING
     ldr  x15, [x17, #TH_TMP15]
     ldr  x16, [x17, #TH_TMP16]
@@ -301,7 +316,7 @@ idroid_fast_svc_entry:
     tbz  w15, #24, .Lulw_enoent_errno   // ULF_NO_ERRNO = 0x01000000
     mov  x0, #-2                        // -ENOENT
     mov  x1, #0
-    cmn  xzr, xzr                       // Carry = 0
+    FAST_CLEAR_CARRY
     FAST_PARK_IF_ENDING
     ldr  x15, [x17, #TH_TMP15]
     ldr  x16, [x17, #TH_TMP16]
@@ -310,7 +325,7 @@ idroid_fast_svc_entry:
 .Lulw_enoent_errno:
     mov  x0, #2                         // Darwin ENOENT
     mov  x1, #0
-    cmp  xzr, xzr                       // Carry = 1 (BSD error)
+    FAST_SET_CARRY
     FAST_PARK_IF_ENDING
     ldr  x15, [x17, #TH_TMP15]
     ldr  x16, [x17, #TH_TMP16]
@@ -362,7 +377,7 @@ idroid_fast_ulock_load:
 .Lulwait_ok:
     mov  x0, #0
     mov  x1, #0
-    cmn  xzr, xzr                       // Carry = 0 (BSD success)
+    FAST_CLEAR_CARRY
     ldr  x15, [x17, #TH_TMP15]
     ldr  x16, [x17, #TH_TMP16]
     ldr  x17, [x17, #TH_FAST_MC + MC_PC]
@@ -375,6 +390,8 @@ idroid_fast_ulock_load:
     cbnz w15, idroid_fast_svc_slow
     sxtw x15, w0
     tbnz x15, #63, idroid_fast_svc_slow // fd < 0
+    sub  w16, w0, #IDROID_LOG_FD
+    cbz  w16, idroid_fast_svc_slow      // fd == kLogFd
     sub  x15, x15, #IDROID_PRIVATE_FD_LO
     tbz  x15, #63, idroid_fast_svc_slow // fd >= kPrivate
     tbnz x2, #63, idroid_fast_svc_slow  // whence < 0
@@ -388,7 +405,7 @@ idroid_fast_ulock_load:
     tbnz x0, #63, .Llseek_err
     ldr  x8, [x17, #TH_LEAF_X8]
     mov  x1, #0
-    cmn  xzr, xzr                       // Carry = 0
+    FAST_CLEAR_CARRY
     FAST_PARK_IF_ENDING
     ldr  x15, [x17, #TH_TMP15]
     ldr  x16, [x17, #TH_TMP16]
@@ -408,6 +425,8 @@ idroid_fast_ulock_load:
     cbnz w15, idroid_fast_svc_slow
     sxtw x15, w0
     tbnz x15, #63, idroid_fast_svc_slow
+    sub  w16, w0, #IDROID_LOG_FD
+    cbz  w16, idroid_fast_svc_slow      // fd == kLogFd
     sub  x15, x15, #IDROID_PRIVATE_FD_LO
     tbz  x15, #63, idroid_fast_svc_slow
     str  x0, [x17, #TH_LEAF_X0]
@@ -418,7 +437,7 @@ idroid_fast_ulock_load:
     tbnz x0, #63, .Llseek_err
     ldr  x8, [x17, #TH_LEAF_X8]
     mov  x1, #0
-    cmn  xzr, xzr                       // Carry = 0
+    FAST_CLEAR_CARRY
     FAST_PARK_IF_ENDING
     ldr  x15, [x17, #TH_TMP15]
     ldr  x16, [x17, #TH_TMP16]
@@ -467,7 +486,7 @@ idroid_fast_ulock_load:
 .Lfast_leaf_zero:
     mov  x0, #0
     mov  x1, #0
-    cmn  xzr, xzr                       // Carry = 0 (BSD success)
+    FAST_CLEAR_CARRY
     FAST_PARK_IF_ENDING
     ldr  x15, [x17, #TH_TMP15]
     ldr  x16, [x17, #TH_TMP16]
@@ -675,7 +694,7 @@ idroid_fast_selfcounts_store:
     cbnz w16, idroid_fast_svc_slow
     mov  x0, x15
     mov  x1, #0
-    cmn  xzr, xzr                       // adds xzr, xzr, xzr: clear Carry flag (BSD success) in 1 cycle
+    FAST_CLEAR_CARRY
     ldr  x15, [x17, #TH_TMP15]
     ldr  x16, [x17, #TH_TMP16]
     ldr  x17, [x17, #TH_FAST_MC + MC_PC]
