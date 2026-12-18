@@ -37,6 +37,7 @@ extern "C" __attribute__((visibility("hidden"))) int32_t g_fast_self_pid = 0;
 extern "C" __attribute__((visibility("hidden"))) const int32_t* g_fast_ppid_ptr = nullptr;
 extern "C" __attribute__((visibility("hidden"))) const void* g_fast_cred_ptr = nullptr;
 extern "C" __attribute__((visibility("hidden"))) uint8_t g_fast_cred_assumed = 0;
+extern "C" __attribute__((visibility("hidden"))) int g_fast_ending = 0;
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -737,6 +738,7 @@ void unwatch_exit(ExitWatch* watch) {
 bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, int32_t* status,
                  ExitWatch** watch) {
   if (watch && *watch) {
+    shm::QuiesceGuard qg;
     ExitWatch* w = *watch;
     if (w->slot >= 0 && w->slot < kMaxProcs) {
       const Proc& p = g->procs[w->slot];
@@ -1239,7 +1241,9 @@ void note_tweak_culprit(const char* dylib_name, bool from_backtrace) {
 
 void on_exit(int status) {
   int none = 0;
-  if (!g_ending.compare_exchange_strong(none, gettid(), std::memory_order_acq_rel)) stay_if_ending();
+  const int tid = gettid();
+  if (!g_ending.compare_exchange_strong(none, tid, std::memory_order_acq_rel)) stay_if_ending();
+  __atomic_store_n(&g_fast_ending, tid, __ATOMIC_RELEASE);
   if (g) {
     if (self().pid == 1 || log_on(Log::kLoad))
       logf("ikernel: pid %d (%s) exits, status %#x", self().pid, self().path, status);
@@ -2356,6 +2360,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     ipc::become_task(slot);
     threads::reset_after_fork();
     g_ending.store(0, std::memory_order_relaxed);  // (another thread of the parent's may have begun to end it)
+    __atomic_store_n(&g_fast_ending, 0, __ATOMIC_RELAXED);
     kevent::reset_after_fork();
     gpu::reset_after_fork();
     iosurface::reset_after_fork();
@@ -2549,6 +2554,7 @@ trap::Sys fork() {
   ipc::become_task(slot);
   threads::reset_after_fork();
   g_ending.store(0, std::memory_order_relaxed);  // (another thread of the parent's may have begun to end it)
+  __atomic_store_n(&g_fast_ending, 0, __ATOMIC_RELAXED);
   kevent::reset_after_fork();
   gpu::reset_after_fork();
   iosurface::reset_after_fork();

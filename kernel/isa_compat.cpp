@@ -113,6 +113,7 @@ bool generic_pac(mcontext_t& m, unsigned rm, unsigned rn, unsigned rd) {
 plain_forms::CodeRanges g_ranges;
 Lock g_ranges_lock;
 std::atomic<int> g_range_count{0};
+std::atomic<uint32_t> g_range_writers{0};
 std::atomic<uint64_t> g_range_lo{UINT64_MAX};
 std::atomic<uint64_t> g_range_hi{0};
 
@@ -334,29 +335,39 @@ static uint64_t host_frequency() {
 }
 
 void note_image(uint64_t header, uint64_t len) {
+  g_range_writers.fetch_add(1, std::memory_order_seq_cst);
   Hold hold(g_ranges_lock);
   g_ranges.forget(header, header + len);
   plain_forms::each_code_section(header, len, [](uint64_t lo, uint64_t hi) { g_ranges.add(lo, hi); });
   sync_range_bounds_locked();
+  g_range_writers.fetch_sub(1, std::memory_order_seq_cst);
 }
 
 void note_copy(uint64_t src, uint64_t dst, uint64_t len) {
+  g_range_writers.fetch_add(1, std::memory_order_seq_cst);
   Hold hold(g_ranges_lock);
   g_ranges.copy(src, dst, len);
   sync_range_bounds_locked();
+  g_range_writers.fetch_sub(1, std::memory_order_seq_cst);
 }
 
 void forget(uint64_t addr, uint64_t len) {
-  if (!len || g_range_count.load(std::memory_order_acquire) == 0) return;
-  if (addr + len <= g_range_lo.load(std::memory_order_acquire) ||
-      addr >= g_range_hi.load(std::memory_order_acquire))
-    return;
+  if (!len) return;
+  if (g_range_writers.load(std::memory_order_seq_cst) == 0) {
+    if (g_range_count.load(std::memory_order_acquire) == 0) return;
+    if (addr + len <= g_range_lo.load(std::memory_order_acquire) ||
+        addr >= g_range_hi.load(std::memory_order_acquire))
+      return;
+  }
   Hold hold(g_ranges_lock);
   g_ranges.forget(addr, addr + len);
   g_range_count.store(g_ranges.count, std::memory_order_release);
 }
 
-void reset_after_fork() { new (&g_ranges_lock) Lock(); }  // (the lock may be another thread's, not here)
+void reset_after_fork() {
+  new (&g_ranges_lock) Lock();
+  g_range_writers.store(0, std::memory_order_relaxed);
+}  // (the lock may be another thread's, not here)
 
 void forget_all() {
   reset_after_fork();

@@ -77,6 +77,7 @@ static_assert(__builtin_offsetof(ThreadHost, tmp_x16) == 72);
 static_assert(__builtin_offsetof(ThreadHost, pending_sigs) == 80);
 static_assert(__builtin_offsetof(ThreadHost, guest_sigmask) == 84);
 static_assert(__builtin_offsetof(ThreadHost, suspend_count) == 88);
+static_assert(__builtin_offsetof(ThreadHost, traps) == 92);
 static_assert(__builtin_offsetof(ThreadHost, fast_q) == 96);
 static_assert(__builtin_offsetof(ThreadHost, fast_uc) == 608);
 static_assert(__builtin_offsetof(ThreadHost, fast_fpsr) == 5264);

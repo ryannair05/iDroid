@@ -24,6 +24,7 @@
 #define TH_PENDING_SIGS 80
 #define TH_SIGMASK      84
 #define TH_SUSPEND      88
+#define TH_TRAPS        92
 #define TH_FAST_Q       96
 #define TH_FAST_UC      608
 #define TH_FAST_MC      (TH_FAST_UC + 176)
@@ -48,12 +49,17 @@
 #define LINUX_NR_MADVISE      233
 #define LINUX_MADV_FREE       8
 #define LINUX_FUTEX_WAKE         1
+#define LINUX_FUTEX_WAIT_PRIVATE 128
 #define LINUX_FUTEX_WAKE_PRIVATE 129
 #define IDROID_PRIVATE_FD_LO     2000
 
-// Check whether any pending suspend, autoreap, or guest signal requires the slow path.
+// Check whether process exit, pending suspend, autoreap, or guest signal requires the slow path.
 // Clobbers only x15 and x16; preserves NZCV and all guest registers.
 .macro FAST_BAIL_IF_PENDING
+    adrp x15, g_fast_ending
+    add  x15, x15, :lo12:g_fast_ending
+    ldar w15, [x15]
+    cbnz w15, idroid_fast_svc_slow
     ldr  w15, [x17, #TH_SUSPEND]
     cbnz w15, idroid_fast_svc_slow
     adrp x15, g_need_reap_children
@@ -67,6 +73,16 @@
     ldr  w16, [x16, :lo12:g_pending_guest_sigs]
     orr  w15, w15, w16
     cbnz w15, idroid_fast_svc_slow
+.endm
+
+// Return-side process exit barrier after a side-effecting fast syscall: if another thread
+// began on_exit(), park without replaying the syscall or returning to guest code.
+// Preserves NZCV and all guest return registers.
+.macro FAST_PARK_IF_ENDING
+    adrp x15, g_fast_ending
+    add  x15, x15, :lo12:g_fast_ending
+    ldar w15, [x15]
+    cbnz w15, .Lfast_park_ending
 .endm
 
 // void idroid_enter_guest_regs(const uint64_t regs[11])  x0..x7, sp, pc, x18
@@ -162,6 +178,14 @@ idroid_fast_svc_entry:
     //         thread_selfid (372)
     // Preserves TPIDR_EL0, SP, Q0..Q31, and all GPRs except return reg(s) and x17
     // (and NZCV on the slow path and on Mach traps).
+    // Route call #0 and every 256th fast trap through the C++ dispatcher without clobbering
+    // NZCV so ThreadHost::traps, commpage::quiescent_tick() (fires when (traps & 15) == 0),
+    // and probe_tick() always advance even in fast-only syscall loops.
+    ldr  w15, [x17, #TH_TRAPS]
+    and  w16, w15, #0xff
+    cbz  w16, idroid_fast_svc_slow
+    add  w15, w15, #1
+    str  w15, [x17, #TH_TRAPS]
     ldr  x16, [x17, #TH_TMP16]
     // Check 32-bit ARM time traps first (libsystem_kernel loads w16 = -3/-4).
     add  w15, w16, #3
@@ -225,6 +249,7 @@ idroid_fast_svc_entry:
     svc  #0
     ldr  x8, [x17, #TH_LEAF_X8]
     mov  x0, #0
+    FAST_PARK_IF_ENDING
     ldr  x15, [x17, #TH_TMP15]
     ldr  x16, [x17, #TH_TMP16]
     ldr  x17, [x17, #TH_FAST_MC + MC_PC]
@@ -264,6 +289,7 @@ idroid_fast_svc_entry:
     mov  x0, #0
     mov  x1, #0
     cmn  xzr, xzr                       // Carry = 0 (BSD success)
+    FAST_PARK_IF_ENDING
     ldr  x15, [x17, #TH_TMP15]
     ldr  x16, [x17, #TH_TMP16]
     ldr  x17, [x17, #TH_FAST_MC + MC_PC]
@@ -276,6 +302,7 @@ idroid_fast_svc_entry:
     mov  x0, #-2                        // -ENOENT
     mov  x1, #0
     cmn  xzr, xzr                       // Carry = 0
+    FAST_PARK_IF_ENDING
     ldr  x15, [x17, #TH_TMP15]
     ldr  x16, [x17, #TH_TMP16]
     ldr  x17, [x17, #TH_FAST_MC + MC_PC]
@@ -284,6 +311,7 @@ idroid_fast_svc_entry:
     mov  x0, #2                         // Darwin ENOENT
     mov  x1, #0
     cmp  xzr, xzr                       // Carry = 1 (BSD error)
+    FAST_PARK_IF_ENDING
     ldr  x15, [x17, #TH_TMP15]
     ldr  x16, [x17, #TH_TMP16]
     ldr  x17, [x17, #TH_FAST_MC + MC_PC]
@@ -361,6 +389,7 @@ idroid_fast_ulock_load:
     ldr  x8, [x17, #TH_LEAF_X8]
     mov  x1, #0
     cmn  xzr, xzr                       // Carry = 0
+    FAST_PARK_IF_ENDING
     ldr  x15, [x17, #TH_TMP15]
     ldr  x16, [x17, #TH_TMP16]
     ldr  x17, [x17, #TH_FAST_MC + MC_PC]
@@ -390,6 +419,7 @@ idroid_fast_ulock_load:
     ldr  x8, [x17, #TH_LEAF_X8]
     mov  x1, #0
     cmn  xzr, xzr                       // Carry = 0
+    FAST_PARK_IF_ENDING
     ldr  x15, [x17, #TH_TMP15]
     ldr  x16, [x17, #TH_TMP16]
     ldr  x17, [x17, #TH_FAST_MC + MC_PC]
@@ -438,6 +468,7 @@ idroid_fast_ulock_load:
     mov  x0, #0
     mov  x1, #0
     cmn  xzr, xzr                       // Carry = 0 (BSD success)
+    FAST_PARK_IF_ENDING
     ldr  x15, [x17, #TH_TMP15]
     ldr  x16, [x17, #TH_TMP16]
     ldr  x17, [x17, #TH_FAST_MC + MC_PC]
@@ -539,6 +570,10 @@ idroid_fast_selfcounts_store:
 .Lfast_host_self:
     mov  w15, #0x203                    // ipc::kHostName
 .Lfast_mach_ret:
+    adrp x16, g_fast_ending
+    add  x16, x16, :lo12:g_fast_ending
+    ldar w16, [x16]
+    cbnz w16, idroid_fast_svc_slow
     ldr  w16, [x17, #TH_SUSPEND]
     cbnz w16, idroid_fast_svc_slow
     adrp x16, g_need_reap_children
@@ -621,6 +656,10 @@ idroid_fast_selfcounts_store:
     ldr  w15, [x17, #TH_HOST_TID]
     cbz  w15, idroid_fast_svc_slow
 .Lfast_bsd_ret:
+    adrp x16, g_fast_ending
+    add  x16, x16, :lo12:g_fast_ending
+    ldar w16, [x16]
+    cbnz w16, idroid_fast_svc_slow
     ldr  w16, [x17, #TH_SUSPEND]
     cbnz w16, idroid_fast_svc_slow
     adrp x16, g_need_reap_children
@@ -643,11 +682,15 @@ idroid_fast_selfcounts_store:
     br   x17
 
 .Lfast_time:
-    // Bail to the slow path (preserving guest x0 and NZCV) if thread suspend, child
-    // auto-reap, or any unmasked guest signal is pending, so tight clock loops cannot
-    // defer signal delivery or suspend. Auto-reap is checked as call_leave() does: with
-    // SIGCHLD ignored, a later child exit only sets the process's child_exited flag, so
-    // the slow path must run whenever auto-reaping is on.
+    // Bail to the slow path (preserving guest x0 and NZCV) if process exit, thread suspend,
+    // child auto-reap, or any unmasked guest signal is pending, so tight clock loops cannot
+    // defer signal delivery, suspend, or exit teardown. Auto-reap is checked as call_leave()
+    // does: with SIGCHLD ignored, a later child exit only sets the process's child_exited
+    // flag, so the slow path must run whenever auto-reaping is on.
+    adrp x15, g_fast_ending
+    add  x15, x15, :lo12:g_fast_ending
+    ldar w15, [x15]
+    cbnz w15, idroid_fast_svc_slow
     ldr  w15, [x17, #TH_SUSPEND]
     cbnz w15, idroid_fast_svc_slow
     adrp x15, g_need_reap_children
@@ -682,6 +725,30 @@ idroid_fast_selfcounts_store:
     movz x15, #0x3600
     movk x15, #0x016e, lsl #16
     add  x0, x0, x15
+    ldr  x15, [x17, #TH_TMP15]
+    ldr  x16, [x17, #TH_TMP16]
+    ldr  x17, [x17, #TH_FAST_MC + MC_PC]
+    br   x17
+
+.Lfast_park_ending:
+    // Another thread has begun on_exit(); if it isn't us, park forever without returning
+    // to guest code or replaying the side-effecting syscall.
+    ldr  w16, [x17, #TH_HOST_TID]
+    eor  w16, w15, w16
+    cbz  w16, .Lfast_park_resume
+.Lfast_park_loop:
+    adrp x0, g_fast_ending
+    add  x0, x0, :lo12:g_fast_ending
+    mov  w1, #LINUX_FUTEX_WAIT_PRIVATE
+    mov  w2, w15
+    mov  x3, #0
+    mov  w8, #LINUX_NR_FUTEX
+    svc  #0
+    adrp x0, g_fast_ending
+    add  x0, x0, :lo12:g_fast_ending
+    ldar w15, [x0]
+    cbnz w15, .Lfast_park_loop
+.Lfast_park_resume:
     ldr  x15, [x17, #TH_TMP15]
     ldr  x16, [x17, #TH_TMP16]
     ldr  x17, [x17, #TH_FAST_MC + MC_PC]
