@@ -16,6 +16,7 @@
 #include <cstring>
 #include <vector>
 
+#include "gpu.h"
 #include "identity.h"
 #include "log.h"
 #include "maps_reader.h"
@@ -1666,8 +1667,55 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
   }
   // Routines that only need success: set-calls and policy hints.
   switch (rq.id) {
+    case gen::MIG_thread_policy_set: {
+      if (kind == Kobj::kThread && rq.data_size >= 8) {
+        const uint32_t flavor = arg<uint32_t>(rq, 0);
+        const uint32_t cnt = arg<uint32_t>(rq, 4);
+        const int32_t tid = thread_host_tid(rq.remote);
+        if (tid > 0 && cnt >= 1 && rq.data_size >= 8 + 4 * cnt) {
+          const int32_t self_tid = static_cast<int32_t>(gettid());
+          if (flavor == 2 || flavor == 10) {
+            // THREAD_TIME_CONSTRAINT(_WITH_PRIORITY)_POLICY: real-time CoreAnimation /
+            // DisplayLink / UIKit animation / audio threads.
+            setpriority(PRIO_PROCESS, static_cast<id_t>(tid), -6);
+            if (tid == self_tid) {
+              const char* base = strrchr(g_exe_path, '/');
+              base = base ? base + 1 : g_exe_path;
+              const bool is_shell = strcmp(base, "SpringBoard") == 0 ||
+                                    strcmp(base, "backboardd") == 0 ||
+                                    strcmp(base, "WindowServer") == 0;
+              static std::atomic<int> rt_pid{0};
+              static std::atomic<int> rt_registered{0};
+              const int cur_pid = static_cast<int>(getpid());
+              if (rt_pid.load(std::memory_order_relaxed) != cur_pid) {
+                rt_pid.store(cur_pid, std::memory_order_relaxed);
+                rt_registered.store(0, std::memory_order_relaxed);
+              }
+              static thread_local int t_rt_pid = 0;
+              if (t_rt_pid != cur_pid &&
+                  (is_shell || (!proc::is_early_shed_appex(g_exe_path) &&
+                                strstr(g_exe_path, ".app/") != nullptr)) &&
+                  rt_registered.fetch_add(1, std::memory_order_relaxed) < 6) {
+                t_rt_pid = cur_pid;
+                gpu::frame_thread(is_shell);
+              }
+            }
+          } else if (flavor == 3) {
+            // THREAD_PRECEDENCE_POLICY: importance > 0 indicates elevated scheduling priority.
+            const int32_t importance = arg<int32_t>(rq, 8);
+            if (importance >= 30) setpriority(PRIO_PROCESS, static_cast<id_t>(tid), -4);
+            else if (importance >= 15) setpriority(PRIO_PROCESS, static_cast<id_t>(tid), -2);
+          } else if (flavor == 9 && tid == self_tid) {
+            // THREAD_QOS_POLICY
+            const uint32_t tier = arg<uint32_t>(rq, 8);
+            if (tier >= 1 && tier <= 6) threads::qos_nice_apply(tier);
+          }
+        }
+      }
+      n = r.simple(KERN_SUCCESS);
+      return 0;
+    }
     case gen::MIG_mach_port_assert_attributes:  // launchd checks its service ports' attributes
-    case gen::MIG_thread_policy_set:
     case gen::MIG_thread_set_policy:
     case gen::MIG_thread_policy:
     case gen::MIG_thread_wire:

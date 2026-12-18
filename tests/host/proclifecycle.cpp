@@ -22,6 +22,7 @@ ThreadHost* current_thread() { return nullptr; }
 namespace threads {
 void kevent_request(bool) {}
 void workloop_request(uint64_t, int32_t) {}
+void qos_nice_apply(uint32_t) {}
 }
 namespace trap {
 void necp_duplicated(int, int, bool, bool) {}
@@ -110,7 +111,11 @@ extern "C" int __wrap_waitid(idtype_t type, id_t id, siginfo_t* si, int options)
 
 namespace idroid::iosurface { void port_gone(uint32_t) { fatal("unexpected IOSurface"); } }
 namespace idroid::memobj { void port_gone(uint64_t) { fatal("unexpected memory entry"); } }
-namespace idroid::gpu { void event_port_gone(uint64_t) { fatal("unexpected GPU event"); } }
+namespace idroid::gpu {
+void event_port_gone(uint64_t) { fatal("unexpected GPU event"); }
+void frame_thread(bool) {}
+}
+namespace idroid { int32_t thread_host_tid(uint32_t) { return 0; } }
 
 namespace {
 namespace p = idroid::proc;

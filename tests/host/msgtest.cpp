@@ -2976,6 +2976,148 @@ int main(int argc, char** argv) {
     ipc::port_destruct(a.local, 0, 0);
   }
 
+  // Early port slot reuse must never redirect queued message rights (reply send-once,
+  // inline port descriptor, or OOL port array) to an unrelated newly allocated port, nor
+  // corrupt Port::srights / fire spurious notifications when an unread message is destroyed.
+  // Run BEFORE the full-table exhaustion test so port_free_q is small and draining + cycling
+  // deterministically reuses the exact port slots of reply, desc_p, and ool_p.
+  {
+    int orig = ipc::current_task();
+    const int32_t qpid = 7019;
+    int qt = ipc::task_create_for_spawn(qpid, orig);
+    check(qt >= 0, "port-reuse-queued: create task");
+    ipc::become_task(qt);
+    trap::Ctx ctx{};
+
+    // First drain any existing free-queue entries into a temporary batch, then release after
+    // our target ports are queued, so target slots are guaranteed to be popped into `repl`.
+    auto test_queued_after_reuse = [&](bool receive_msg) {
+      uint32_t dst = ipc::port_allocate(1);
+      uint32_t reply = ipc::port_allocate(1);
+      uint32_t desc_p = ipc::port_allocate(1);
+      uint32_t ool_p = ipc::port_allocate(1);
+      uint32_t ns_sink = ipc::port_allocate(1);
+      check(dst && reply && desc_p && ool_p && ns_sink, "port-reuse-queued: allocate ports");
+      check(ipc::port_insert_right(desc_p, desc_p, 20) == 0,
+            "port-reuse-queued: make send right on desc_p");
+      check(ipc::port_insert_right(ool_p, ool_p, 20) == 0,
+            "port-reuse-queued: make send right on ool_p");
+
+      // Build complex message: reply=MAKE_SEND_ONCE(21), desc0=port(COPY_SEND=19),
+      // desc1=OOL_PORTS(COPY_SEND=19).
+      uint32_t ool_arr[1] = {ool_p};
+      uint8_t sbuf[64] = {};
+      uint32_t bits = 0x80000000u | 20u | (21u << 8);
+      uint32_t sz = 24 + 4 + 12 + 16;
+      memcpy(sbuf + 0, &bits, 4);
+      memcpy(sbuf + 4, &sz, 4);
+      memcpy(sbuf + 8, &dst, 4);
+      memcpy(sbuf + 12, &reply, 4);
+      uint32_t msgid = 0x5151;
+      memcpy(sbuf + 20, &msgid, 4);
+      uint32_t ndesc = 2;
+      memcpy(sbuf + 24, &ndesc, 4);
+      memcpy(sbuf + 28, &desc_p, 4);
+      sbuf[28 + 10] = 19;  // COPY_SEND
+      sbuf[28 + 11] = 0;   // MACH_MSG_PORT_DESCRIPTOR
+      uint64_t ool_addr = reinterpret_cast<uint64_t>(ool_arr);
+      uint32_t ool_cnt = 1;
+      memcpy(sbuf + 40, &ool_addr, 8);
+      sbuf[40 + 8] = 0;
+      sbuf[40 + 9] = 0;
+      sbuf[40 + 10] = 19;  // COPY_SEND
+      sbuf[40 + 11] = 2;   // MACH_MSG_OOL_PORTS_DESCRIPTOR
+      memcpy(sbuf + 40 + 12, &ool_cnt, 4);
+
+      ipc::MsgArgs sa{};
+      sa.buf = reinterpret_cast<uint64_t>(sbuf);
+      sa.options = 1;  // MACH_SEND_MSG
+      sa.send_size = sz;
+      sa.bits = bits;
+      sa.remote = dst;
+      sa.local = reply;
+      sa.id = msgid;
+      check(ipc::mach_msg(ctx, sa) == 0, "port-reuse-queued: send message");
+
+      // Destroy all three referenced ports before the receiver dequeues the message.
+      check(ipc::port_destroy(qt, reply, qpid) == 0, "port-reuse-queued: destroy reply");
+      check(ipc::port_destroy(qt, desc_p, qpid) == 0, "port-reuse-queued: destroy desc_p");
+      check(ipc::port_destroy(qt, ool_p, qpid) == 0, "port-reuse-queued: destroy ool_p");
+
+      // Push >512 more freed slots into port_free_q so try_alloc_port pops FIFO from the head,
+      // then keep 1500 live replacement ports (which necessarily span past every pre-existing
+      // entry in port_free_q and occupy the exact recycled slots of reply, desc_p, and ool_p).
+      constexpr int kChurn = 600;
+      constexpr int kRepl = 1500;
+      std::vector<uint32_t> churn(kChurn);
+      for (int i = 0; i < kChurn; ++i) churn[i] = ipc::port_allocate(1);
+      for (int i = 0; i < kChurn; ++i) ipc::port_destroy(qt, churn[i], qpid);
+      std::vector<uint32_t> repl(kRepl);
+      for (int i = 0; i < kRepl; ++i) {
+        repl[i] = ipc::port_allocate(1);
+        check(repl[i] != 0, "port-reuse-queued: repl alloc");
+        check(ipc::port_insert_right(repl[i], repl[i], 20) == 0, "port-reuse-queued: repl send right");
+        uint32_t prev = 0;
+        check(ipc::port_request_notification(repl[i], 70 /*NO_SENDERS*/, 0, ns_sink, 21 /*MAKE_SEND_ONCE*/,
+                                             &prev) == 0,
+              "port-reuse-queued: arm NO_SENDERS on replacement");
+      }
+
+      if (receive_msg) {
+        uint8_t rbuf[256] = {};
+        ipc::MsgArgs ra{};
+        ra.buf = reinterpret_cast<uint64_t>(rbuf);
+        ra.options = 2;  // MACH_RCV_MSG
+        ra.rcv_size = sizeof rbuf;
+        ra.rcv_name = dst;
+        check(ipc::mach_msg(ctx, ra) == 0, "port-reuse-queued: receive message");
+        uint32_t got_reply = 0, got_desc = 0;
+        memcpy(&got_reply, rbuf + 8, 4);
+        memcpy(&got_desc, rbuf + 28, 4);
+        uint64_t got_ool_addr = 0;
+        uint32_t got_ool_cnt = 0;
+        memcpy(&got_ool_addr, rbuf + 40, 8);
+        memcpy(&got_ool_cnt, rbuf + 40 + 12, 4);
+        uint32_t got_ool_port = 0;
+        if (got_ool_addr && got_ool_cnt == 1)
+          memcpy(&got_ool_port, reinterpret_cast<const void*>(got_ool_addr), 4);
+        check(got_reply == 0xffffffffu, "port-reuse-queued: reply arrives as MACH_PORT_DEAD");
+        check(got_desc == 0xffffffffu, "port-reuse-queued: inline port arrives as MACH_PORT_DEAD");
+        check(got_ool_port == 0xffffffffu, "port-reuse-queued: OOL port arrives as MACH_PORT_DEAD");
+        if (got_ool_addr) vm::deallocate(got_ool_addr, 4);
+        check(ipc::port_destroy(qt, dst, qpid) == 0, "port-reuse-queued: destroy dst");
+      } else {
+        check(ipc::port_destroy(qt, dst, qpid) == 0, "port-reuse-queued: destroy unread dst");
+      }
+
+      // Verify EVERY replacement port still has live Port::srights > 0 (via port_get_attributes
+      // flavor 2, mps_srights at index 6), armed ns_notify (index 8), and zero spurious messages
+      // on either the replacement ports or ns_sink.
+      uint32_t ns_size = 0, ns_mem = 0;
+      bool repl_intact = !ipc::peek(ns_sink, &ns_size, &ns_mem);
+      for (int i = 0; i < kRepl; ++i) {
+        int32_t status[10] = {};
+        uint32_t cnt = 10;
+        if (ipc::port_get_attributes(repl[i], 2, reinterpret_cast<uint64_t>(status),
+                                     reinterpret_cast<uint64_t>(&cnt)) != 0 ||
+            status[6] == 0 || status[8] == 0) {
+          repl_intact = false;
+        }
+        uint32_t psize = 0, pmem = 0;
+        if (ipc::peek(repl[i], &psize, &pmem)) repl_intact = false;
+        ipc::port_destroy(qt, repl[i], qpid);
+      }
+      check(repl_intact, receive_msg ? "port-reuse-queued: replacement ports srights & notifications intact after receive"
+                                     : "port-reuse-queued: replacement ports srights & notifications intact after destroy_msg");
+      ipc::port_destroy(qt, ns_sink, qpid);
+    };
+
+    test_queued_after_reuse(true);
+    test_queued_after_reuse(false);
+    ipc::become_task(orig);
+    ipc::task_destroy(qt, qpid);
+  }
+
   // A full name space or a full port table is an error for the caller, not the end of the process.
   {
     const int me = ipc::current_task();
@@ -3046,6 +3188,149 @@ int main(int argc, char** argv) {
     }
     for (uint32_t n : sets) ipc::port_destroy(me, n);
     ipc::task_destroy(child, cpid);
+  }
+
+  // Single-receiver wakeups must not strand queued messages when multiple timers expire in one
+  // scan or when a MACH_RCV_LARGE receiver declines an oversized message while another waits.
+  {
+    auto mono_ms = []() -> int64_t {
+      struct timespec ts{};
+      clock_gettime(CLOCK_MONOTONIC, &ts);
+      return static_cast<int64_t>(ts.tv_sec) * 1000 + ts.tv_nsec / 1000000;
+    };
+
+    uint32_t pset = ipc::port_allocate(3 /*PORT_SET*/);
+    uint32_t t1 = ipc::mk_timer_create();
+    uint32_t t2 = ipc::mk_timer_create();
+    check(pset && t1 && t2, "multi-wake: allocate port set and two mk_timers");
+    check(ipc::port_insert_member(t1, pset) == 0 && ipc::port_insert_member(t2, pset) == 0,
+          "multi-wake: insert both timers into port set");
+
+    struct RcvArg {
+      uint32_t name;
+      uint32_t options;
+      uint32_t cap;
+      uint64_t kr = UINT64_MAX;
+      int64_t done_ms = 0;
+    };
+    auto rcv_fn = [](void* p) -> void* {
+      auto* a = static_cast<RcvArg*>(p);
+      uint8_t buf[256] = {};
+      trap::Ctx ctx{};
+      ipc::MsgArgs ma{};
+      ma.options = a->options;
+      ma.buf = reinterpret_cast<uint64_t>(buf);
+      ma.rcv_size = a->cap;
+      ma.rcv_name = a->name;
+      ma.timeout_ms = 5000;
+      a->kr = ipc::mach_msg(ctx, ma);
+      struct timespec ts{};
+      clock_gettime(CLOCK_MONOTONIC, &ts);
+      a->done_ms = static_cast<int64_t>(ts.tv_sec) * 1000 + ts.tv_nsec / 1000000;
+      return nullptr;
+    };
+
+    // Two receivers sleeping on the same port set; arm both timers for the exact same deadline
+    // so timer_main enqueues both inside one IpcHold. Both receivers must wake well before the
+    // 5-second receive timeout (proving neither missed a wakeup and rode the timeout loop).
+    RcvArg r1{pset, 2 | 0x100, 256}, r2{pset, 2 | 0x100, 256};
+    pthread_t th1{}, th2{};
+    check(pthread_create(&th1, nullptr, rcv_fn, &r1) == 0 && pthread_create(&th2, nullptr, rcv_fn, &r2) == 0,
+          "multi-wake: start two sleeping port-set receivers");
+    poll(nullptr, 0, 30);
+    const uint64_t base = g_test_abs_time.load(std::memory_order_acquire) + 1'000'000;
+    const uint64_t expire = base + 500'000;  // ~20 ms in ticks at 24 MHz
+    g_test_abs_time.store(base, std::memory_order_release);
+    const int64_t t_arm = mono_ms();
+    check(ipc::mk_timer_arm(t1, expire) == 0 && ipc::mk_timer_arm(t2, expire) == 0,
+          "multi-wake: arm both timers at the same deadline");
+    poll(nullptr, 0, 20);
+    g_test_abs_time.store(expire + 1, std::memory_order_release);
+    pthread_join(th1, nullptr);
+    pthread_join(th2, nullptr);
+    check(r1.kr == 0 && r2.kr == 0 && (r1.done_ms - t_arm) < 1000 && (r2.done_ms - t_arm) < 1000,
+          "multi-wake: both receivers wake promptly on simultaneous timer expirations");
+    ipc::port_destroy(ipc::current_task(), t1);
+    ipc::port_destroy(ipc::current_task(), t2);
+    ipc::port_destroy(ipc::current_task(), pset);
+
+    // MACH_RCV_LARGE leaves the message queued and must immediately wake another waiting receiver.
+    // Start the small MACH_RCV_LARGE receiver first so it queues at the head of the futex wait
+    // queue, declines with MACH_RCV_TOO_LARGE, and hands off to the large receiver well before
+    // the 5-second receive timeout.
+    uint32_t lp = ipc::port_allocate(1);
+    check(lp != 0, "multi-wake: allocate port for MACH_RCV_LARGE handoff");
+    RcvArg small_r{lp, 2 | 0x4 | 0x100, 24};   // MACH_RCV_LARGE, too small for 64-byte payload
+    RcvArg big_r{lp, 2 | 0x100, 256};
+    pthread_t sth{}, bth{};
+    check(pthread_create(&sth, nullptr, rcv_fn, &small_r) == 0,
+          "multi-wake: start small (MACH_RCV_LARGE) receiver first");
+    poll(nullptr, 0, 40);
+    check(pthread_create(&bth, nullptr, rcv_fn, &big_r) == 0,
+          "multi-wake: start large receiver second");
+    poll(nullptr, 0, 40);
+    uint8_t payload[64] = {};
+    uint32_t hdr[6] = {20 /*MAKE_SEND*/, sizeof payload, lp, 0, 0, 0x4242};
+    memcpy(payload, hdr, 24);
+    trap::Ctx ctx{};
+    ipc::MsgArgs sa{};
+    sa.options = 1;
+    sa.buf = reinterpret_cast<uint64_t>(payload);
+    sa.send_size = sizeof payload;
+    sa.bits = hdr[0];
+    sa.remote = lp;
+    sa.id = 0x4242;
+    const int64_t t_send = mono_ms();
+    check(ipc::mach_msg(ctx, sa) == 0, "multi-wake: send 64-byte message");
+    pthread_join(sth, nullptr);
+    pthread_join(bth, nullptr);
+    check(small_r.kr == 0x10004004u /*MACH_RCV_TOO_LARGE*/ && big_r.kr == 0 &&
+              (small_r.done_ms - t_send) < 1000 && (big_r.done_ms - t_send) < 1000,
+          "multi-wake: MACH_RCV_LARGE returns TOO_LARGE and hands off promptly to eligible receiver");
+    ipc::port_destroy(ipc::current_task(), lp);
+  }
+
+  // Per-task FIFO name reuse keeps name_hi bounded while bumping the 6-bit generation
+  // in bits 2..7 so stale names fail with KERN_INVALID_NAME even after index reuse.
+  {
+    const int orig = ipc::current_task();
+    const int32_t npid = 609;
+    int nt = ipc::task_create_for_spawn(npid, orig);
+    check(nt >= 0, "name-reuse: create task");
+    if (nt >= 0) {
+      ipc::become_task(nt);
+      uint32_t first = ipc::port_allocate(1);
+      check(first != 0 && ipc::port_destruct(first, 0, 0) == 0, "name-reuse: alloc+destruct first");
+      bool saw_same_idx_new_gen = false;
+      bool stale_rejected = true;
+      for (int i = 0; i < 300; ++i) {
+        uint32_t p = ipc::port_allocate(1);
+        check(p != 0, "name-reuse: alloc succeeds");
+        if ((p >> 8) == (first >> 8) && p != first) {
+          saw_same_idx_new_gen = true;
+          uint32_t ty = 0;
+          if (ipc::port_type(first, &ty) != 15 /*KERN_INVALID_NAME*/) stale_rejected = false;
+        }
+        check(ipc::port_destruct(p, 0, 0) == 0, "name-reuse: destruct succeeds");
+      }
+      uint32_t tsz = 0, inuse = 0;
+      check(ipc::port_space_basic_info(nt, tsz, inuse) && tsz < 200,
+            "name-reuse: name_hi stays bounded under FIFO reuse");
+      check(saw_same_idx_new_gen, "name-reuse: reuses freed index with incremented generation");
+      check(stale_rejected, "name-reuse: stale generation name rejected after index reuse");
+
+      // port_destroy must also feed the name reuse ring so repeated alloc+destroy stays bounded.
+      for (int i = 0; i < 400; ++i) {
+        uint32_t p = ipc::port_allocate(1);
+        check(p != 0, "name-reuse-destroy: alloc succeeds");
+        check(ipc::port_destroy(nt, p, npid) == 0, "name-reuse-destroy: port_destroy succeeds");
+      }
+      uint32_t tsz2 = 0, inuse2 = 0;
+      check(ipc::port_space_basic_info(nt, tsz2, inuse2) && tsz2 < 200,
+            "name-reuse-destroy: name_hi stays bounded under port_destroy");
+      ipc::become_task(orig);
+      ipc::task_destroy(nt, npid);
+    }
   }
 
   if (failures) {
