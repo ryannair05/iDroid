@@ -457,8 +457,15 @@ public final class MainActivity extends Activity {
             return;
         }
         int edge = panel.takenEdge();
-        if ((edge == PanelView.EDGE_RIGHT && rightEdgeGoesHome())
-                || (edge == PanelView.EDGE_NONE && hasBackButton())) backWithoutGesture();
+        if (edge == PanelView.EDGE_RIGHT) {
+            if (rightEdgeForwardsToIos(this)) {
+                if (panel.backStart(panel.getWidth(), panel.getHeight() / 2f, true)) panel.backEnd(true);
+            } else {
+                backWithoutGesture();
+            }
+            return;
+        }
+        if (edge == PanelView.EDGE_NONE && hasBackButton()) backWithoutGesture();
     }
 
     /**
@@ -504,7 +511,7 @@ public final class MainActivity extends Activity {
                     public void onBackStarted(BackEvent e) {
                         int swipeEdge = e.getSwipeEdge();
                         boolean left = swipeEdge == BackEvent.EDGE_LEFT;
-                        boolean rightForIos = swipeEdge == BackEvent.EDGE_RIGHT && !rightEdgeGoesHome();
+                        boolean rightForIos = swipeEdge == BackEvent.EDGE_RIGHT && rightEdgeForwardsToIos(MainActivity.this);
                         fromEdge = !mac && (left || rightForIos);
                         float[] at = inPanel(e);
                         following = fromEdge && panel.backStart(at[0], at[1], rightForIos);
@@ -681,12 +688,13 @@ public final class MainActivity extends Activity {
     private boolean pinAttemptedThisResume;
 
     /**
-     * Whether Android's right-edge Back gesture presses iOS Home (off by default: right-edge
-     * swipes are excluded from Android Back and forwarded to iOS).
+     * Single shared policy for right-edge gesture handling and exclusion: only iPhone guests
+     * forward right-edge swipes to iOS (unless the user opted into RIGHT_EDGE_HOME). iPad, Watch,
+     * and Mac guests preserve their existing right-edge Back behavior.
      */
-    private boolean rightEdgeGoesHome() {
-        return Device.current(this) == Device.PHONE
-                && getSharedPreferences("panel", MODE_PRIVATE).getBoolean(RIGHT_EDGE_HOME, false);
+    static boolean rightEdgeForwardsToIos(android.content.Context c) {
+        return Device.current(c) == Device.PHONE
+                && !c.getSharedPreferences("panel", MODE_PRIVATE).getBoolean(RIGHT_EDGE_HOME, false);
     }
 
     private boolean wantsScreenPin() {
@@ -700,14 +708,20 @@ public final class MainActivity extends Activity {
         return am != null && am.getLockTaskModeState() != android.app.ActivityManager.LOCK_TASK_MODE_NONE;
     }
 
+    /** Unpins if pinned so separate-affinity activities like SettingsActivity can launch. */
+    void unpinIfPinned() {
+        if (!isScreenPinned()) return;
+        try {
+            stopLockTask();
+        } catch (IllegalStateException | SecurityException e) {
+            android.util.Log.w("iDroid", "stopLockTask failed", e);
+        }
+    }
+
     /** Toggles Android Screen Pinning to block Android Home, Recents, and notification shade swipes. */
     void toggleScreenPin() {
         if (isScreenPinned()) {
-            try {
-                stopLockTask();
-            } catch (IllegalStateException | SecurityException e) {
-                android.util.Log.w("iDroid", "stopLockTask failed", e);
-            }
+            unpinIfPinned();
             return;
         }
         try {

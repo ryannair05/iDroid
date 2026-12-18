@@ -1028,9 +1028,11 @@ public final class SettingsActivity extends Activity {
                     indexSetting(R.string.settings_status_room,
                             "status bar room gesture top 状态栏 顶部 留白 手势", Page.CONTROLS,
                             R.drawable.ic_ui_home_controls, purple);
-                    indexSetting(R.string.settings_bottom_room,
-                            "bottom gesture room home bar 底部 手势 留白", Page.CONTROLS,
-                            R.drawable.ic_ui_home_controls, purple);
+                    if (!getSharedPreferences("panel", MODE_PRIVATE).getBoolean(MainActivity.NAV_BAR, false)) {
+                        indexSetting(R.string.settings_bottom_room,
+                                "bottom gesture room home bar 底部 手势 留白", Page.CONTROLS,
+                                R.drawable.ic_ui_home_controls, purple);
+                    }
                 }
                 indexSetting(R.string.settings_right_edge_home,
                         "right edge back gesture home 右边缘 返回 手势 主屏幕", Page.CONTROLS,

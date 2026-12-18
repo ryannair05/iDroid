@@ -204,8 +204,10 @@ final class GuestQuickActions {
                 pinned ? R.string.nav_unpin : R.string.nav_pin, activity::toggleScreenPin);
         if (pinned) pin.setColorFilter(activity.getColor(R.color.accent));
         LinearLayout bottom = row(box);
-        button(bottom, R.drawable.nav_switch, R.string.nav_switch,
-                () -> activity.startActivity(new Intent(activity, SettingsActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)));
+        button(bottom, R.drawable.nav_switch, R.string.nav_switch, () -> {
+            activity.unpinIfPinned();
+            activity.startActivity(new Intent(activity, SettingsActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        });
         bottom.addView(new HoldPower(), cell());
         android.widget.ScrollView scroll = new android.widget.ScrollView(activity);
         scroll.addView(box);

@@ -622,9 +622,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         int rightW = Math.min(width / 2, Math.max(minW, sysRight));
         int exclH = Math.min(height, (int) (GESTURE_EXCLUSION_HEIGHT_DP * density));
         if (leftW <= 0 || exclH <= 0) return;
-        boolean excludeRight = !mac && !watch && !getContext()
-                .getSharedPreferences("panel", Context.MODE_PRIVATE)
-                .getBoolean(MainActivity.RIGHT_EDGE_HOME, false);
+        boolean excludeRight = MainActivity.rightEdgeForwardsToIos(getContext());
         if (exclusionActive && width == exclusionWidth && height == exclusionHeight
                 && leftW == exclusionLeftW && rightW == exclusionRightW
                 && excludeRight == exclusionRightEdge && density == exclusionDensity) return;
