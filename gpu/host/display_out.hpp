@@ -52,6 +52,11 @@ class DisplayOut {
   // `say` writes a line of the host's log.
   explicit DisplayOut(void (*say)(const char* fmt, ...)) : say_(say) {}
 
+  void set_touch_boost(void (*cb)(void*), void* ctx) {
+    touch_boost_ctx_ = ctx;
+    touch_boost_cb_.store(cb, std::memory_order_release);
+  }
+
   bool start(uint32_t width, uint32_t height, const std::string& relay) {
     width_ = width, height_ = height, relay_ = relay;
     const char* drv = getenv("IDROID_VULKAN_DRIVER_NAME");
@@ -551,6 +556,8 @@ class DisplayOut {
           showing_ = showing;
           hidden_by_app_ = DisplayGate::is_hidden_showing(compatible, showing, p.d, kDisplayShowingHidden);
           sync_gate_locked();
+        } else if (p.magic == kDisplayTouchBoost) {
+          if (auto cb = touch_boost_cb_.load(std::memory_order_acquire)) cb(touch_boost_ctx_);
         } else if (p.magic == kDisplayRefresh) {
           int64_t period_ns = 0;
           if (display_parse_refresh_packet(&p, &period_ns) &&
@@ -596,6 +603,8 @@ class DisplayOut {
   }
 
   void (*say_)(const char* fmt, ...);
+  std::atomic<void (*)(void*)> touch_boost_cb_{nullptr};
+  void* touch_boost_ctx_ = nullptr;
   uint32_t width_ = 0, height_ = 0;
   std::string relay_;
   bool panvk_ = false;
