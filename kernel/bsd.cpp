@@ -959,10 +959,10 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
   if (!gpth) return Sys::fail(d::EFAULT_);
   char host_path[path::kMax];
   bool follow = !(dflags & (d::O_NOFOLLOW_ | d::O_SYMLINK_));
-  // Fast 1-syscall path for read-only opens of existing files inside a cached parent directory.
-  // Passes O_NOFOLLOW so symlinks (ELOOP) and missing/changed entries (ENOENT/ENOTDIR) fall back
-  // to full path::resolve(). Skip for DiskImageMounter (needs diskimage::opening) and /Volumes
-  // (needs VolumeAccess registration against concurrent ejects).
+  // Fast 1-syscall path for read-only opens inside a cached parent directory.
+  // Passes O_NOFOLLOW so symlinks (ELOOP, or ENOTDIR under O_DIRECTORY) fall back to full
+  // path::resolve(); ENOENT returns directly since the parent is cached and validated by fs_gen.
+  // Skip for DiskImageMounter (needs diskimage::opening) and /Volumes (needs VolumeAccess).
   if (follow && static_cast<int32_t>(dirfd) == d::AT_FDCWD_ &&
       (dflags & d::O_ACCMODE_) == 0 &&
       !(dflags & (d::O_CREAT_ | d::O_TRUNC_ | d::O_APPEND_ | d::O_EXLOCK_ | d::O_SHLOCK_)) &&
@@ -984,7 +984,7 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
       ILOG(kPath, "open %s -> %d (fast)", host_path, fd);
       return host(fd);
     }
-    if (errno != ELOOP && errno != ENOENT && errno != ENOTDIR) return host(fd);
+    if (errno != ELOOP && errno != ENOTDIR) return host(fd);
   }
   if (int e = at_path(dirfd, p, follow, host_path)) return Sys::fail(e);
   int lflags = d::open_flags_to_linux(dflags, host_path);
