@@ -62,9 +62,24 @@ void qos_nice_set_delta_for(int32_t host_tid, int delta, int32_t* cached_delta) 
   if (__atomic_load_n(slot, __ATOMIC_ACQUIRE) == eff_delta) return;
   Hold hold(g_nice_lock);
   if (__atomic_load_n(slot, __ATOMIC_ACQUIRE) == eff_delta) return;
+  const int saved_errno = errno;
   if (setpriority(PRIO_PROCESS, static_cast<id_t>(host_tid), target) == 0)
     __atomic_store_n(slot, eff_delta, __ATOMIC_RELEASE);
+  errno = saved_errno;
 }
+
+namespace {
+int qos_nice_for_creation_impl() {
+  int32_t* slot = self_nice_slot();
+  const int32_t saved = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+  if (saved != 0 && saved != INT32_MIN) set_nice_delta(0);
+  return saved;
+}
+
+void qos_nice_restore_impl(int saved) {
+  if (saved != 0 && saved != INT32_MIN) set_nice_delta(saved);
+}
+}  // namespace
 
 void qos_nice_init() {
   errno = 0;
@@ -78,6 +93,8 @@ void qos_nice_init() {
   g_base_nice = base;
   g_min_nice = static_cast<int>(min_allowed < -20L ? -20L : min_allowed);
   g_nice_usable = g_qos_nice && back;
+  g_qos_nice_for_creation = qos_nice_for_creation_impl;
+  g_qos_nice_restore = qos_nice_restore_impl;
   if (g_qos_nice && !back)
     logf("ikernel: QoS niceness off: RLIMIT_NICE %ld would not let a thread back to nice %d",
          static_cast<long>(rl.rlim_cur), base);

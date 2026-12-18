@@ -2028,7 +2028,10 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
       clock_gettime(CLOCK_MONOTONIC, &now);
       left = (deadline.tv_sec - now.tv_sec) * 1000000000ll + (deadline.tv_nsec - now.tv_nsec);
       if (left <= 0) {
-        waitp_ptr->waiters.fetch_sub(1, std::memory_order_relaxed);
+        const uint32_t prev_waiters = waitp_ptr->waiters.fetch_sub(1, std::memory_order_relaxed);
+        // If a single-receiver wake arrived right as we timed out, hand it off to another waiter.
+        if (prev_waiters > 1 && waitp_ptr->seq.load(std::memory_order_acquire) != seq)
+          shm::futex_wake_one(&waitp_ptr->seq);
         if (out_more) *out_more = false;
         return MACH_RCV_TIMED_OUT;
       }

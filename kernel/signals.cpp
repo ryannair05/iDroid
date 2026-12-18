@@ -101,7 +101,10 @@ int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)(v
     if (lsig > 0) sigaddset(&set, lsig);
   }
   pthread_sigmask(SIG_BLOCK, &set, &old);
+  const int saved_nice =
+      threads::g_qos_nice_for_creation ? threads::g_qos_nice_for_creation() : 0;
   int r = pthread_create(t, attr, main, arg);
+  if (threads::g_qos_nice_restore) threads::g_qos_nice_restore(saved_nice);
   pthread_sigmask(SIG_SETMASK, &old, nullptr);
   return r;
 }
