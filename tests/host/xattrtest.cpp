@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <sys/un.h>
 #include <sys/xattr.h>
@@ -413,24 +414,18 @@ int main() {
     (void)darwin::set_guest_mode(nullptr, fdb, 0400);
 
     static int hook_path_calls = 0;
-    static int hook_dup_calls = 0;
     static int hook_release_calls = 0;
     static bool all_high_fds = true;
+    static bool all_opath = true;
     static const private_fd::Hooks kTestHooks{
         [](const char* p, int fl, bool* ns) -> int {
           ++hook_path_calls;
           *ns = true;
+          if ((fl & O_PATH) == 0) all_opath = false;
           int raw = open(p, fl);
           if (raw < 0) return -1;
           int hi = fcntl(raw, F_DUPFD_CLOEXEC, fileport::kPrivate);
           close(raw);
-          if (hi >= 0 && hi < fileport::kPrivate) all_high_fds = false;
-          return hi;
-        },
-        [](int fd, bool* ns) -> int {
-          ++hook_dup_calls;
-          *ns = true;
-          int hi = fcntl(fd, F_DUPFD_CLOEXEC, fileport::kPrivate);
           if (hi >= 0 && hi < fileport::kPrivate) all_high_fds = false;
           return hi;
         },
@@ -457,7 +452,7 @@ int main() {
     check(verifyA.st_uid == 0 && verifyA.st_gid == 0 && (verifyA.st_mode & 07777) == 0644,
           "concurrent dup2 does not poison original inode's xattr cache");
 
-    // Path-based miss must also go through the synchronized high-fd hook.
+    // Path-based miss must also go through the synchronized high-fd O_PATH hook.
     char fp[512];
     snprintf(fp, sizeof fp, "%s/pinhook", dir);
     int fdp = open(fp, O_CREAT | O_RDWR, 0644);
@@ -465,9 +460,42 @@ int main() {
     struct stat stp{};
     check(stat(fp, &stp) == 0, "pin-hook test: stat");
     darwin::apply_guest_mode(stp, fp, -1);
-    check(hook_path_calls > 0 && hook_dup_calls > 0 && hook_release_calls == hook_path_calls + hook_dup_calls &&
-              all_high_fds,
-          "apply_guest_mode coordinates temporary pins above fileport::kPrivate via private_fd::Hooks");
+    check(hook_path_calls >= 3 && hook_release_calls == hook_path_calls && all_high_fds && all_opath,
+          "apply_guest_mode coordinates O_PATH pins above fileport::kPrivate via private_fd::Hooks");
+
+    // Uncached descriptor-based metadata lookup must never release a POSIX F_SETLK record lock.
+    char flpath[512];
+    snprintf(flpath, sizeof flpath, "%s/posixlock", dir);
+    int lfd = open(flpath, O_CREAT | O_RDWR, 0644);
+    check(lfd >= 0, "posix-lock test: open");
+    if (lfd >= 0) {
+      struct flock lk{};
+      lk.l_type = F_WRLCK;
+      lk.l_whence = SEEK_SET;
+      lk.l_start = 0;
+      lk.l_len = 0;
+      check(fcntl(lfd, F_SETLK, &lk) == 0, "posix-lock test: acquire F_WRLCK");
+      struct stat lst{};
+      check(fstat(lfd, &lst) == 0, "posix-lock test: fstat");
+      darwin::apply_guest_mode(lst, nullptr, lfd);
+      pid_t ch = fork();
+      if (ch == 0) {
+        int cfd = open(flpath, O_RDWR);
+        struct flock probe{};
+        probe.l_type = F_WRLCK;
+        probe.l_whence = SEEK_SET;
+        probe.l_start = 0;
+        probe.l_len = 0;
+        int ok = (cfd >= 0 && fcntl(cfd, F_GETLK, &probe) == 0 && probe.l_type == F_WRLCK);
+        if (cfd >= 0) close(cfd);
+        _exit(ok ? 0 : 1);
+      }
+      int status = 0;
+      check(ch > 0 && waitpid(ch, &status, 0) == ch && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+            "uncached fd apply_guest_mode preserves POSIX F_SETLK record lock");
+      close(lfd);
+      unlink(flpath);
+    }
     private_fd::set_hooks(nullptr);
 
     if (workfd >= 0) close(workfd);

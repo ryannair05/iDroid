@@ -213,15 +213,16 @@ int main() {
         "an assumed-identity update leaves the process credential unchanged");
   check(!proc::set_ids(false, cred::kSetEffective, 701, 0, &snapshot) && proc::cred().euid == 700,
         "a denied ID update leaves the selected credential unchanged");
-  // Same-PID exec derives fast-path eligibility from assumed_identity(), keeping it off while
-  // assumed and re-enabling it only after returning to the process credential.
-  g_fast_cred_assumed = proc::assumed_identity() ? 1 : 0;
-  check(g_fast_cred_assumed == 1, "exec-derived fast-path flag stays disabled while assumed");
+  // Same-PID exec calls proc::sync_fast_cred_on_exec(), keeping the assembly fast-path flag off
+  // while an assumed identity is active and re-enabling it only after returning to process creds.
+  g_fast_cred_assumed = 0;  // force wrong value to prove sync_fast_cred_on_exec() restores 1
+  proc::sync_fast_cred_on_exec();
+  check(g_fast_cred_assumed == 1, "sync_fast_cred_on_exec keeps fast path disabled while assumed");
   check(proc::assume_identity(proc::kAuthIdNone, proc::kAuthIdNone) == 0 && same(proc::cred(), root),
         "return from the assumed identity to the process credential");
-  g_fast_cred_assumed = proc::assumed_identity() ? 1 : 0;
+  proc::sync_fast_cred_on_exec();
   check(!proc::assumed_identity() && g_fast_cred_assumed == 0,
-        "exec-derived fast-path flag re-enables once assumed identity is dropped");
+        "sync_fast_cred_on_exec re-enables fast path once assumed identity is dropped");
 
   printf("proccredtest: %s\n", failures ? "FAILED" : "all ok");
   return failures ? 1 : 0;

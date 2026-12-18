@@ -3,6 +3,8 @@
 #include "proc.h"
 
 #include "battery.h"
+#include "bluetooth.h"
+#include "bluetooth_audio.h"
 #include "bsd_aio.h"
 #include "fileport.h"
 #include "gpu.h"
@@ -19,6 +21,7 @@
 #include <signal.h>
 #include <sched.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/sysinfo.h>
 #include <sys/wait.h>
@@ -41,6 +44,7 @@ extern "C" __attribute__((visibility("hidden"))) uint8_t g_fast_cred_assumed = 0
 #include <vector>
 
 #include "commpage.h"
+#include "diskimage.h"
 #include "cred.h"
 #include "darwin.h"
 #include "ipc.h"
@@ -110,6 +114,7 @@ pid_t fork_guest() {
   vm::after_fork();
   if (child == 0) {
     shm::reset_after_fork();
+    bluetooth::audio::reset_after_fork();
     trap::reset_fd_slots_after_fork();
     path::fork_child();
     g_reaper.store(kIdle, std::memory_order_relaxed);
@@ -188,6 +193,8 @@ struct Proc {
   int32_t task_role;              // task_role_t, TASK_UNSPECIFIED (0) until set
   uint64_t tcp_rx_bytes, tcp_tx_bytes, tcp_rx_packets, tcp_tx_packets;
   uint64_t udp_rx_bytes, udp_tx_bytes, udp_rx_packets, udp_tx_packets;
+  struct rusage children_ru;      // RUSAGE_CHILDREN: the guest children its wait4 collected (kept
+                                  // across exec, as XNU's p_cru; a new process starts with none)
 };
 
 constexpr int kMaxTweakDaemons = 64;
@@ -432,6 +439,10 @@ int guest_env(const char* gpath, const char** out) {
     if (!replaced) out[n++] = g_guest_env[i];
   }
   if (g_panel_env) out[n++] = g_panel_env;
+  if (bluetooth::socket_path && bluetooth::daemon(gpath)) {
+    out[n++] = bluetooth::kTransport;
+    return n;
+  }
   // The Maps widget can request a snapshot before loading Metal. Load its MapKit
   // adapter at exec, only where installed and without replacing a developer's override.
   if (identity::phone() &&
@@ -795,7 +806,7 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
 // info so observers never see stale pre-exec or cleared state.
 [[noreturn]] void exec_image_impl(const char* path_in, const char* invoked_path, const char* const* argv_in,
                                   const char* const* envp_in, bool notify_exec) {
-  g_fast_cred_assumed = assumed_identity() ? 1 : 0;
+  sync_fast_cred_on_exec();
   // Copy everything that may live in the old image first.
   char path_buf[path::kMax];
   snprintf(path_buf, sizeof path_buf, "%s", path_in);
@@ -808,6 +819,9 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
   char** envp = static_cast<char**>(calloc(nenv + 1, sizeof(char*)));
   for (int i = 0; i < argc; ++i) argv[i] = strdup(argv_in[i]);
   for (int i = 0; i < nenv; ++i) envp[i] = strdup(envp_in[i]);
+  diskimage::ExecRequest request;
+  const bool hdiutil = diskimage::plan_exec(path_buf, argv, request);
+  if (hdiutil) snprintf(path_buf, sizeof path_buf, "/bin/sh");
 
   // XNU shell image activation: replace a script with its interpreter, passing
   // all interpreter arguments, the script path, then the original arguments.
@@ -1034,9 +1048,11 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
         Cred& cr = self().cred;
         cred::Ids uid{cr.ruid, cr.euid, cr.svuid};
         cred::Ids gid{cr.rgid, cr.egid, cr.svgid};
-        const bool setuid_exec = (mode & S_ISUID) != 0;
+        // The disk images' notifyutil (diskimage.h): as if setuid root.
+        const bool root_exec = diskimage::root_exec(resolved, argv);
+        const bool setuid_exec = (mode & S_ISUID) != 0 || root_exec;
         const bool setgid_exec = (mode & S_ISGID) != 0;
-        cred::exec_setid(uid, st.st_uid, setuid_exec);
+        cred::exec_setid(uid, root_exec ? 0 : st.st_uid, setuid_exec);
         cred::exec_setid(gid, st.st_gid, setgid_exec);
         cr.ruid = uid.real;
         cr.euid = uid.eff;
@@ -1082,7 +1098,8 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
   th->thread_port_key = ipc::kobject_key(th->thread_port, mig::Kobj::kThread);
 
   uint64_t lo, hi;
-  uint64_t sp = loader::build_stack(exe, resolved, argc, argv, envp, &lo, &hi, th->thread_port);
+  auto stack = [&] { return loader::build_stack(exe, resolved, argc, argv, envp, &lo, &hi, th->thread_port); };
+  uint64_t sp = hdiutil ? 0 : stack();
   loader::Image dyld;
   if (int e = loader::map_dylinker("/usr/lib/dyld", &dyld)) {
     {
@@ -1100,6 +1117,17 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
     uint32_t seq = self().suspend_seq.load();
     if (__atomic_load_n(&self().suspend_count, __ATOMIC_ACQUIRE) <= 0) break;
     shm::wait(&self().suspend_seq, seq, -1);
+  }
+
+  // hdiutil's output supplies the shell arguments. Neither the spawn deadline nor
+  // the suspended interval should include extracting or ejecting an image.
+  if (hdiutil) {
+    char** reply = diskimage::run_exec(request);
+    for (int i = 0; i < argc; ++i) free(argv[i]);
+    free(argv);
+    argv = reply;
+    for (argc = 0; argv[argc]; ++argc) {}
+    sp = stack();
   }
 
   ILOG(kLoad, "exec %s: dyld %#llx sp %#llx", resolved, (unsigned long long)dyld.entry,
@@ -1120,6 +1148,13 @@ void exec_image(const char* path_in, const char* invoked_path, const char* const
 // in place of the process's own end, or the parent was told of a signal for an exit. On XNU none
 // of them gets back to its program once exit() has begun.
 static std::atomic<int> g_ending{0};
+
+// The process type of this process's spawn (psa_apptype & POSIX_SPAWN_PROC_TYPE_MASK, 0x0f00):
+// 0x100 an app, 0x200 an app that launched in the background (TAL), 0x300 to 0x700 daemons and
+// drivers. A fork's child and a spawn that names none keep it.
+static uint32_t g_proc_type = 0;
+
+bool spawned_as_app() { return g_proc_type == 0x100 || g_proc_type == 0x200; }
 
 void stay_if_ending() {
   const int by = g_ending.load(std::memory_order_acquire);
@@ -1587,11 +1622,21 @@ int copy_spawn_file_actions(uint64_t fa, uint64_t fa_size, std::vector<uint8_t>*
 
 }  // namespace
 
-int read_spawn_attr(uint64_t attr, uint64_t attr_size, uint8_t out[16]) {
+int read_spawn_attr(uint64_t attr, uint64_t attr_size, uint8_t out[16], uint32_t& proc_type) {
   constexpr uint64_t kMinAttr = 16;
+  proc_type = 0;
   if (attr_size == 0) return 0;
   if (attr_size < kMinAttr) return d::EINVAL_;
-  if (!attr || !trap::copy_in(out, attr, kMinAttr)) return d::EFAULT_;
+  // XNU bsd/sys/spawn_internal.h: psa_apptype follows psa_binprefs and psa_pcontrol.
+  constexpr size_t kAppType = 36;
+  uint8_t buf[kAppType + sizeof(proc_type)];
+  const bool has_type = attr_size >= sizeof buf;
+  if (!attr || !trap::copy_in(buf, attr, has_type ? sizeof buf : kMinAttr)) return d::EFAULT_;
+  memcpy(out, buf, kMinAttr);
+  if (has_type) {
+    memcpy(&proc_type, buf + kAppType, sizeof proc_type);
+    proc_type &= 0x0f00;  // POSIX_SPAWN_PROC_TYPE_MASK
+  }
   return 0;
 }
 
@@ -1920,6 +1965,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   uint32_t sigdefault = 0;
   uint32_t sigmask = 0;
   int32_t spawn_pgroup = 0;
+  uint32_t spawn_proc_type = 0;
   if (a[2]) {
     if (!trap::copy_in(desc, a[2], sizeof desc)) return trap::Sys::fail(d::EFAULT_);
     const uint64_t attr_size = desc[0];
@@ -1928,7 +1974,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     fa = desc[3];
     pa = desc[5];
     uint8_t attr_buf[16] = {};
-    if (int e = read_spawn_attr(attr, attr_size, attr_buf)) return trap::Sys::fail(e);
+    if (int e = read_spawn_attr(attr, attr_size, attr_buf, spawn_proc_type)) return trap::Sys::fail(e);
     if (attr_size != 0) {
       // Darwin _posix_spawnattr: psa_flags (+0), psa_sigdefault (+4), psa_sigmask (+8), psa_pgroup (+12).
       memcpy(&flags, attr_buf, 2);
@@ -2266,12 +2312,15 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     memcpy(&type, act, 4);
     memcpy(&fd, act + 4, 4);
     if (type >= 0 && type <= 3 &&
-        (fileport::is_endpoint(fd) || is_image_fd(fd) || memobj::is_internal_fd(fd)))
+        (fileport::is_endpoint(fd) || is_image_fd(fd) || gpu::is_host_pidfd(fd) ||
+         memobj::is_internal_fd(fd)))
       continue;
     if (type == 2) {
       int nfd;
       memcpy(&nfd, act + 8, 4);
-      if (fileport::is_endpoint(nfd) || is_image_fd(nfd) || memobj::is_internal_fd(nfd)) continue;
+      if (fileport::is_endpoint(nfd) || is_image_fd(nfd) || gpu::is_host_pidfd(nfd) ||
+          memobj::is_internal_fd(nfd))
+        continue;
       if (nfd >= 0 && nfd < 1024) keep[nfd] = true;
     } else if (fd >= 0 && fd < 1024 && type != 1) keep[fd] = true;
     // POSIX_SPAWN_SETEXEC keeps this process's kevent state (no reset_after_fork): drop
@@ -2352,6 +2401,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   if (flags & 0x08) {  // POSIX_SPAWN_SETSIGMASK: apply signal mask
     guest_signals_set_mask(current_thread(), sigmask);
   }
+  if (spawn_proc_type) g_proc_type = spawn_proc_type;
   trap::necp_reset(trap::NecpReset::Exec);
   exec_image_impl(gpath, gpath, argv, envp, setexec);
 }
@@ -2450,6 +2500,19 @@ trap::Sys fork() {
   return trap::Sys::ok(static_cast<uint64_t>(pid), 1);
 }
 
+static void prepare_exec_replace() {
+  // Other threads of the old image end with it (exec keeps only the calling thread).
+  stay_if_ending();
+  threads::kill_others();
+  threads::reset_after_fork();
+  kevent::reset_after_exec();
+  gpu::reset_after_fork();
+  iosurface::reset_after_fork();
+  iokit::reset_after_fork();
+  trap::reset_sync_after_fork();
+  trap::necp_reset(trap::NecpReset::Exec);
+}
+
 // execve(path, argv, envp)
 trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   char hpath[path::kMax], canonical[path::kMax];
@@ -2463,17 +2526,20 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   const char* added[18];
   const int nadded = guest_env(canonical, added);
   char** envp = copy_strings(a[2], added, nadded);
-  // Other threads of the old image end with it (exec keeps only the calling thread).
-  stay_if_ending();
-  threads::kill_others();
-  threads::reset_after_fork();
-  kevent::reset_after_exec();
-  gpu::reset_after_fork();
-  iosurface::reset_after_fork();
-  iokit::reset_after_fork();
-  trap::reset_sync_after_fork();
-  trap::necp_reset(trap::NecpReset::Exec);
+  prepare_exec_replace();
   exec_image_impl(canonical, invoked, argv, envp, true);
+}
+
+void exec_replace(const char* gpath_in, const char* const* argv) {
+  char hpath[path::kMax], canonical[path::kMax];
+  if (path::resolve(gpath_in, true, hpath, canonical) != 0) snprintf(canonical, sizeof canonical, "%s", gpath_in);
+  const char* env[20];
+  int n = 0;
+  env[n++] = "PATH=/usr/bin:/bin:/usr/sbin:/sbin";
+  n += guest_env(canonical, env + n);
+  env[n] = nullptr;
+  prepare_exec_replace();
+  exec_image_impl(canonical, gpath_in, argv, env, true);
 }
 
 // The identity the calling thread has assumed (settid), if any: that of the process whose
@@ -2503,6 +2569,8 @@ bool set_ids(bool gid, idroid::cred::Which which, uint32_t a, uint32_t b, Cred* 
 }
 
 bool assumed_identity() { return assumed(); }
+
+void sync_fast_cred_on_exec() { g_fast_cred_assumed = assumed() ? 1 : 0; }
 
 int assume_identity(uint32_t uid, uint32_t gid) {
   shm::Hold h(g->lock);
@@ -3064,7 +3132,9 @@ namespace {
 // wait4 and SIGCHLD autoreap share selection and ownership. A wildcard host
 // wait could consume a failed spawn's status before its caller sees the error.
 // Keep the lock across each nonblocking wait so a recycled PID cannot match.
-trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread) {
+// ru, when given, gets the reaped child's resource usage (wait4's rusage).
+trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread,
+                     struct rusage* ru = nullptr) {
   // A silent host death (e.g. SIGTERM) can leave both the observer and
   // a wildcard waiter asleep. Keep active waits shorter than the idle scan.
   constexpr int64_t kPollNs = 50000000;
@@ -3119,7 +3189,7 @@ trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread)
           }
         }
         do {
-          host = waitpid(p.host_pid, &st, WNOHANG | (options & WUNTRACED));
+          host = ::wait4(p.host_pid, &st, WNOHANG | (options & WUNTRACED), ru);
           if (host < 0 && errno == EINTR && guest_signal_has_pending(thread))
             return trap::Sys::fail(d::EINTR_);
         } while (host < 0 && errno == EINTR);
@@ -3199,6 +3269,31 @@ void reap_auto_reaped_children() {
   }
 }
 
+// A collected child's usage, added to what RUSAGE_CHILDREN answers as XNU's ruadd adds it:
+// times and counts summed, the largest resident size kept.
+void add_children_usage(const struct rusage& ru) {
+  shm::Hold h(g->lock);
+  struct rusage& t = self().children_ru;
+  auto add_tv = [](struct timeval& to, const struct timeval& v) {
+    to.tv_sec += v.tv_sec;
+    to.tv_usec += v.tv_usec;
+    if (to.tv_usec >= 1000000) { to.tv_sec += 1; to.tv_usec -= 1000000; }
+  };
+  add_tv(t.ru_utime, ru.ru_utime);
+  add_tv(t.ru_stime, ru.ru_stime);
+  if (ru.ru_maxrss > t.ru_maxrss) t.ru_maxrss = ru.ru_maxrss;
+  t.ru_ixrss += ru.ru_ixrss; t.ru_idrss += ru.ru_idrss; t.ru_isrss += ru.ru_isrss;
+  t.ru_minflt += ru.ru_minflt; t.ru_majflt += ru.ru_majflt; t.ru_nswap += ru.ru_nswap;
+  t.ru_inblock += ru.ru_inblock; t.ru_oublock += ru.ru_oublock;
+  t.ru_msgsnd += ru.ru_msgsnd; t.ru_msgrcv += ru.ru_msgrcv; t.ru_nsignals += ru.ru_nsignals;
+  t.ru_nvcsw += ru.ru_nvcsw; t.ru_nivcsw += ru.ru_nivcsw;
+}
+
+void children_usage(struct rusage* out) {
+  shm::Hold h(g->lock);
+  *out = self().children_ru;
+}
+
 // wait4(pid, status*, options, rusage*)
 trap::Sys wait4(trap::Ctx& c, const uint64_t* a) {
   const bool autoreap = guest_sigchld_autoreap();
@@ -3207,11 +3302,13 @@ trap::Sys wait4(trap::Ctx& c, const uint64_t* a) {
   int options = static_cast<int>(a[2]) & (WNOHANG | WUNTRACED);
   for (;;) {
     int st = 0;
-    auto result = wait_child(gpid, options, st, c.th);
+    struct rusage ru{};
+    auto result = wait_child(gpid, options, st, c.th, &ru);
     if (result.err || !result.v0) return result;
     if (autoreap && (WIFEXITED(st) || WIFSIGNALED(st))) continue;
+    if (WIFEXITED(st) || WIFSIGNALED(st)) add_children_usage(ru);  // whether asked for or not
     if (a[1]) memcpy(reinterpret_cast<void*>(a[1]), &st, 4);
-    if (a[3]) memset(reinterpret_cast<void*>(a[3]), 0, 144);
+    if (a[3]) d::rusage_from_linux(ru, reinterpret_cast<void*>(a[3]));
     return result;
   }
 }

@@ -4,6 +4,7 @@
 
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/xattr.h>
 #include <cerrno>
@@ -102,6 +103,13 @@ int32_t dev_from_linux(uint64_t dev) {
   return static_cast<int32_t>(((major & 0xff) << 24) | (minor & 0xffffff));
 }
 
+void rusage_from_linux(const struct ::rusage& in, void* out) {
+  struct ::rusage r = in;
+  r.ru_maxrss *= 1024;
+  static_assert(sizeof r == 144, "Darwin's struct rusage is 144 bytes");
+  memcpy(out, &r, sizeof r);
+}
+
 void stat_from_linux(const struct ::stat& s, stat64_* o) {
   *o = {};
   o->dev = static_cast<int32_t>(s.st_dev);
@@ -174,7 +182,7 @@ void invalidate_xattr_cache() {
 }
 
 int set_guest_mode(const char* host_path, int fd, uint32_t mode, bool follow) {
-  if (host_path ? is_macos_sealed_host_path(host_path) : is_macos_sealed_fd(fd)) return EROFS_;
+  if (host_path ? is_read_only_host_path(host_path) : is_read_only_fd(fd)) return EROFS_;
   struct ::stat st;
   int r = fd >= 0 ? fstat(fd, &st) : (follow ? stat(host_path, &st) : lstat(host_path, &st));
   if (r != 0) return err(errno);
@@ -313,7 +321,7 @@ int compare_guest_flags(const char* file, uint32_t uid, uint32_t owner, uint32_t
 }
 
 int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow) {
-  if (host_path ? is_macos_sealed_host_path(host_path) : is_macos_sealed_fd(fd)) return EROFS_;
+  if (host_path ? is_read_only_host_path(host_path) : is_read_only_fd(fd)) return EROFS_;
   struct ::stat st;
   int r = fd >= 0 ? fstat(fd, &st) : (follow ? stat(host_path, &st) : lstat(host_path, &st));
   if (r != 0) return err(errno);
@@ -450,6 +458,36 @@ bool is_macos_sealed_fd(int fd) {
   if (n <= 0) return false;
   buf[n] = 0;
   return is_macos_sealed_host_path(buf);
+}
+
+bool (*g_read_only_folders)() = nullptr;
+bool (*g_on_attached_volume)(const char* host_path) = nullptr;
+
+bool is_read_only_host_path(const char* host_path) {
+  return host_path && (is_macos_sealed_host_path(host_path) ||
+                       (g_on_attached_volume && g_on_attached_volume(host_path)));
+}
+
+namespace {
+// Whether fd's file is on an attached volume. Out of line: its path buffer would otherwise
+// be in the frame of every caller of is_read_only_fd (set_guest_mode, under clonefile's deep
+// recursion on the signal stack, among them).
+[[gnu::noinline]] bool fd_on_attached_volume(int fd) {
+  char proc[32], buf[4096];
+  snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+  ssize_t n = readlink(proc, buf, sizeof buf - 1);
+  if (n <= 0) return false;
+  buf[n] = 0;
+  return g_on_attached_volume(buf);
+}
+}  // namespace
+
+bool is_read_only_fd(int fd) {
+  if (fd < 0) return false;
+  if (is_macos_sealed_fd(fd)) return true;
+  // Only while a volume is attached or an attach's or eject's hidden folder may be there.
+  if (!g_read_only_folders || !g_on_attached_volume || !g_read_only_folders()) return false;
+  return fd_on_attached_volume(fd);
 }
 
 int read_guest_flags(const char* host_path, int fd, bool follow, uint32_t* flags,
@@ -613,7 +651,7 @@ int app_bundle_denies_rename(const char* from, const char* to, uint32_t euid, ui
 }
 
 int set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool follow, bool is_new) {
-  if (host_path ? is_macos_sealed_host_path(host_path) : is_macos_sealed_fd(fd)) return EROFS_;
+  if (host_path ? is_read_only_host_path(host_path) : is_read_only_fd(fd)) return EROFS_;
   uint32_t v[2] = {uid, gid};
   uint32_t def = default_owner(host_path, fd);
   int r;
@@ -701,10 +739,11 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
       cur.ctim_sec = st.st_ctim.tv_sec;
       cur.ctim_nsec = st.st_ctim.tv_nsec;
 
-      // Pin the inode via a synchronized private descriptor above fileport::kPrivate and verify
+      // Pin the inode via an O_PATH private descriptor above fileport::kPrivate and verify
       // (dev, ino, ctim) against `st` so neither a concurrent rename/exchange (path lookups) nor
-      // a concurrent dup2/close (descriptor lookups) can cache another inode's xattrs under `st`,
-      // and the temporary descriptor can never collide with a guest low-fd slot.
+      // a concurrent dup2/close (descriptor lookups) can cache another inode's xattrs under `st`.
+      // Always use O_PATH (including via /proc/self/fd/N for fd >= 0) because closing an O_PATH
+      // descriptor never releases process-owned POSIX F_SETLK record locks on Linux.
       int pin = -1;
       bool pin_sync = false;
       bool can_cache = gen != 0;
@@ -713,25 +752,18 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
       const char* probe_path = host_path;
       int probe_fd = fd;
       bool probe_follow = follow;
+      char pin_src[32];
+      const char* pin_target = nullptr;
+      int pin_flags = O_PATH | O_CLOEXEC;
       if (fd >= 0) {
-        pin = private_fd::acquire_dup(fd, &pin_sync);
-        if (pin >= 0) {
-          struct ::stat pst{};
-          if (fstat(pin, &pst) == 0 && pst.st_dev == st.st_dev && pst.st_ino == st.st_ino &&
-              pst.st_ctim.tv_sec == st.st_ctim.tv_sec && pst.st_ctim.tv_nsec == st.st_ctim.tv_nsec) {
-            probe_fd = pin;
-          } else {
-            // Concurrent dup2/mutation changed the inode or ctime behind fd; do not cache.
-            can_cache = false;
-            private_fd::release(pin, pin_sync);
-            pin = -1;
-            pin_sync = false;
-          }
-        } else {
-          can_cache = false;
-        }
+        path::format_proc_self_fd(pin_src, sizeof pin_src, fd);
+        pin_target = pin_src;
       } else if (host_path != nullptr) {
-        pin = private_fd::acquire_path(host_path, O_PATH | O_CLOEXEC | (follow ? 0 : O_NOFOLLOW), &pin_sync);
+        pin_target = host_path;
+        if (!follow) pin_flags |= O_NOFOLLOW;
+      }
+      if (pin_target != nullptr) {
+        pin = private_fd::acquire_path(pin_target, pin_flags, &pin_sync);
         if (pin >= 0) {
           struct ::stat pst{};
           if (fstat(pin, &pst) == 0 && pst.st_dev == st.st_dev && pst.st_ino == st.st_ino &&
@@ -742,7 +774,7 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
             probe_follow = true;
             use_proc = true;
           } else {
-            // Concurrent rename/mutation changed the inode or ctime behind host_path; do not cache.
+            // Concurrent rename/dup2/mutation changed the inode or ctime; do not cache.
             can_cache = false;
             private_fd::release(pin, pin_sync);
             pin = -1;
