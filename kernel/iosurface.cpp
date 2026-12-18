@@ -91,6 +91,7 @@ struct Table {
   uint16_t alloc_hi;   // highest never-used slot index (0..kMaxSurfaces)
   uint16_t free_head;  // 1-based free list of recycled slots (0 = empty)
   uint16_t n_ram_spans;
+  uint8_t ram_spans_dirty;  // set during span index mutations so dead-owner recovery rebuilds safely
   uint16_t id_hash[kIdHash];  // 1-based bucket heads for O(1) find(id)
   RamSpan ram_spans[kMaxSurfaces];  // sorted by `at` under g->lock
   Surface s[kMaxSurfaces];
@@ -519,17 +520,51 @@ void free_slot_locked(int slot) {
   g->free_head = static_cast<uint16_t>(slot + 1);
 }
 
+void ram_spans_rebuild_locked() {
+  uint16_t n = 0;
+  for (uint16_t i = 0; i < g->alloc_hi && i < kMaxSurfaces; ++i) {
+    const Surface& s = g->s[i];
+    if (s.used && s.in_ram && s.ram_len) g->ram_spans[n++] = {s.ram_at, s.ram_len};
+  }
+  std::sort(g->ram_spans, g->ram_spans + n,
+            [](const RamSpan& a, const RamSpan& b) { return a.at < b.at; });
+  g->n_ram_spans = n;
+  std::atomic_signal_fence(std::memory_order_release);
+  g->ram_spans_dirty = 0;
+}
+
+inline void ram_spans_ensure_clean_locked() {
+  if (__builtin_expect(g->ram_spans_dirty != 0, 0)) ram_spans_rebuild_locked();
+}
+
 void ram_span_insert_locked(uint16_t pos, uint64_t at, uint64_t len) {
+  if (__builtin_expect(g->ram_spans_dirty != 0, 0)) {
+    ram_spans_rebuild_locked();
+    // Re-locate insertion point after rebuild.
+    uint16_t lo = 0, hi = g->n_ram_spans;
+    while (lo < hi) {
+      uint16_t mid = static_cast<uint16_t>(lo + ((hi - lo) >> 1));
+      if (g->ram_spans[mid].at < at) lo = static_cast<uint16_t>(mid + 1);
+      else hi = mid;
+    }
+    if (lo < g->n_ram_spans && g->ram_spans[lo].at == at) return;
+    pos = lo;
+  }
   if (g->n_ram_spans >= kMaxSurfaces) return;
+  g->ram_spans_dirty = 1;
+  std::atomic_signal_fence(std::memory_order_release);
   if (pos < g->n_ram_spans) {
     memmove(&g->ram_spans[pos + 1], &g->ram_spans[pos],
             static_cast<size_t>(g->n_ram_spans - pos) * sizeof(RamSpan));
   }
   g->ram_spans[pos] = {at, len};
   ++g->n_ram_spans;
+  std::atomic_signal_fence(std::memory_order_release);
+  g->ram_spans_dirty = 0;
 }
 
 void ram_span_remove_locked(uint64_t at) {
+  ram_spans_ensure_clean_locked();
   uint16_t lo = 0, hi = g->n_ram_spans;
   while (lo < hi) {
     uint16_t mid = static_cast<uint16_t>(lo + ((hi - lo) >> 1));
@@ -537,11 +572,15 @@ void ram_span_remove_locked(uint64_t at) {
     else hi = mid;
   }
   if (lo < g->n_ram_spans && g->ram_spans[lo].at == at) {
+    g->ram_spans_dirty = 1;
+    std::atomic_signal_fence(std::memory_order_release);
     --g->n_ram_spans;
     if (lo < g->n_ram_spans) {
       memmove(&g->ram_spans[lo], &g->ram_spans[lo + 1],
               static_cast<size_t>(g->n_ram_spans - lo) * sizeof(RamSpan));
     }
+    std::atomic_signal_fence(std::memory_order_release);
+    g->ram_spans_dirty = 0;
   }
 }
 
@@ -556,6 +595,7 @@ Surface* find(uint32_t id) {
 // Room for `len` bytes in the surface RAM of `size` bytes, among the surfaces there (g->lock
 // held): the lowest that fits, whole pages. False where none does.
 bool ram_room(uint64_t len, uint64_t size, uint64_t* at, uint16_t* insert_pos = nullptr) {
+  ram_spans_ensure_clean_locked();
   uint64_t from = 0;
   uint16_t pos = 0;
   for (; pos < g->n_ram_spans; ++pos) {
@@ -1522,12 +1562,8 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       memcpy(&id, struct_in.data() + 0x98, 4);
       return change_bulk_attachments(id, reinterpret_cast<const uint8_t*>(struct_in.data()), have, changed);
     }
-    // Properties and bookkeeping the kernel only stores: purgeable state, ownership,
-    // timestamps, accelerator binding, notifications.
-    case 5: case 12: case 17: case 18: case 19: case 20: case 21: case 22: case 24:
-    case 31: case 33: case 43: case 44: case 50: case 52: case 54:
-      return 0;
     default:
+      if (is_noop_selector(selector)) return 0;
       ILOG(kMissing, "IOSurface: unsupported selector %u (in=%zu struct_in=%zu)", selector, in.size(), struct_in.size());
       return kIOReturnUnsupported;
   }

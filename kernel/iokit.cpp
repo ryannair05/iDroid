@@ -2677,7 +2677,8 @@ void* show_swaps(void*) {
   // can run on a guest worker that will later take unrelated work.
   pthread_setname_np(pthread_self(), "display-swap");
   setpriority(PRIO_PROCESS, 0, -8);
-  gpu::frame_thread(true);
+  // Register at ordinary guest rank so capped ADPF sessions keep the primary SwapEnd producer first.
+  gpu::frame_thread(false);
   std::vector<SwapEvent> shown;  // the signals of the swap on the glass
   bool settle = false;
   for (;;) {
@@ -5342,12 +5343,14 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (inband_out > 4096) inband_out = 4096;
       scalar_out = std::min(scalar_out, gpulink::kScalars);
       if (gpu_client) {
-        // Compositor and UI-shell threads that actively submit GPU command work
-        // (Doorbell 0, SubmitBatch 5, Submit 0x105) join the guest ADPF session with
-        // interactive nice; gating on submission selectors prevents one-shot utility
-        // threads at boot from consuming slots.
+        // Compositor and UI-shell threads that actively submit RGFX GPU command work
+        // (Doorbell 0, SubmitBatch 5, Submit 0x105 on kBundleClient only, not kDeviceClient
+        // GetConfig) join the guest ADPF session at ordinary guest rank so they never displace
+        // the primary SwapEnd producer on capped sessions, without mutating reusable worker nice.
         static thread_local bool gpu_hinted = false;
-        if (__builtin_expect(!gpu_hinted && (selector == 0 || selector == 5 || selector == 0x105), 0)) {
+        if (__builtin_expect(!gpu_hinted && cn.type == gpu::kBundleClient &&
+                                 (selector == 0 || selector == 5 || selector == 0x105),
+                             0)) {
           gpu_hinted = true;
           const char* eb = strrchr(g_exe_path, '/');
           const char* prog = eb ? eb + 1 : g_exe_path;
@@ -5355,8 +5358,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               strcmp(prog, "WindowServer") == 0) {
             static std::atomic<int> comp_gpu_threads{0};
             if (comp_gpu_threads.fetch_add(1, std::memory_order_relaxed) < 10) {
-              setpriority(PRIO_PROCESS, 0, -4);
-              gpu::frame_thread(true);
+              gpu::frame_thread(false);
             }
           }
         }
@@ -5439,7 +5441,6 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           static thread_local bool frame_thread = false;
           if (__builtin_expect(!frame_thread, 0)) {
             frame_thread = true;
-            setpriority(PRIO_PROCESS, 0, -6);
             gpu::frame_thread(true);
           }
           if (__builtin_expect(log_on(Log::kMissing), 0)) {
@@ -5540,21 +5541,17 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           out.ret = kIOReturnUnsupported;
           return true;
         }
-        switch (selector) {
-          case 5: case 12: case 17: case 18: case 19: case 20: case 21: case 22: case 24:
-          case 31: case 33: case 43: case 44: case 50: case 52: case 54: {
-            uint64_t s_oscal[gpulink::kScalars] = {};
-            uint8_t s_obytes_stack[128] = {};
-            std::vector<uint8_t> s_obytes_heap;
-            const uint8_t* s_obytes = s_obytes_stack;
-            if (inband_out > sizeof s_obytes_stack) {
-              s_obytes_heap.resize(inband_out);
-              s_obytes = s_obytes_heap.data();
-            }
-            method_reply(s_obytes, inband_out, std::span<const uint64_t>(s_oscal, scalar_out));
-            return true;
+        if (iosurface::is_noop_selector(selector)) {
+          uint64_t s_oscal[gpulink::kScalars] = {};
+          uint8_t s_obytes_stack[128] = {};
+          std::vector<uint8_t> s_obytes_heap;
+          const uint8_t* s_obytes = s_obytes_stack;
+          if (inband_out > sizeof s_obytes_stack) {
+            s_obytes_heap.resize(inband_out);
+            s_obytes = s_obytes_heap.data();
           }
-          default: break;
+          method_reply(s_obytes, inband_out, std::span<const uint64_t>(s_oscal, scalar_out));
+          return true;
         }
       }
       std::vector<uint64_t> scalars = local ? std::vector<uint64_t>(inputs.begin(), inputs.end())

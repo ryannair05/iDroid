@@ -83,7 +83,8 @@ struct SmallBytes {
       return;
     }
     if (heap.empty()) {
-      heap.reserve(len + n > kInline * 2 ? len + n : kInline * 2);
+      const size_t need = len + n;
+      if (heap.capacity() < need) heap.reserve(need > kInline * 2 ? need : kInline * 2);
       heap.insert(heap.end(), small, small + len);
       len = 0;
     }
