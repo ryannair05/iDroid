@@ -795,7 +795,7 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
 // info so observers never see stale pre-exec or cleared state.
 [[noreturn]] void exec_image_impl(const char* path_in, const char* invoked_path, const char* const* argv_in,
                                   const char* const* envp_in, bool notify_exec) {
-  g_fast_cred_assumed = 0;
+  g_fast_cred_assumed = assumed_identity() ? 1 : 0;
   // Copy everything that may live in the old image first.
   char path_buf[path::kMax];
   snprintf(path_buf, sizeof path_buf, "%s", path_in);

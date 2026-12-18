@@ -24,6 +24,7 @@
 
 #include "../../kernel/darwin.h"
 #include "../../kernel/path.h"
+#include "../../kernel/private_fd.h"
 
 namespace idroid {
 uint32_t g_log_mask = 0;
@@ -394,6 +395,87 @@ int main() {
     unlink(fB);
     rmdir(dA);
     rmdir(dB);
+  }
+
+  // Descriptor-based cache fills must not store another inode's metadata when dup2 replaces
+  // `fd` between the caller's fstat() and apply_guest_mode(), and temporary metadata pins must
+  // coordinate via private_fd::Hooks above fileport::kPrivate instead of grabbing low guest fds.
+  {
+    char fa[512], fb[512];
+    snprintf(fa, sizeof fa, "%s/fdswapA", dir);
+    snprintf(fb, sizeof fb, "%s/fdswapB", dir);
+    int fda = open(fa, O_CREAT | O_RDWR, 0644);
+    int fdb = open(fb, O_CREAT | O_RDWR, 0644);
+    check(fda >= 0 && fdb >= 0, "fd-swap cache test: open A and B");
+    (void)darwin::set_owner(nullptr, fda, 0, 0);
+    (void)darwin::set_guest_mode(nullptr, fda, 0644);
+    (void)darwin::set_owner(nullptr, fdb, 501, 501);
+    (void)darwin::set_guest_mode(nullptr, fdb, 0400);
+
+    static int hook_path_calls = 0;
+    static int hook_dup_calls = 0;
+    static int hook_release_calls = 0;
+    static bool all_high_fds = true;
+    static const private_fd::Hooks kTestHooks{
+        [](const char* p, int fl, bool* ns) -> int {
+          ++hook_path_calls;
+          *ns = true;
+          int raw = open(p, fl);
+          if (raw < 0) return -1;
+          int hi = fcntl(raw, F_DUPFD_CLOEXEC, fileport::kPrivate);
+          close(raw);
+          if (hi >= 0 && hi < fileport::kPrivate) all_high_fds = false;
+          return hi;
+        },
+        [](int fd, bool* ns) -> int {
+          ++hook_dup_calls;
+          *ns = true;
+          int hi = fcntl(fd, F_DUPFD_CLOEXEC, fileport::kPrivate);
+          if (hi >= 0 && hi < fileport::kPrivate) all_high_fds = false;
+          return hi;
+        },
+        [](int fd, bool) {
+          ++hook_release_calls;
+          close(fd);
+        },
+        nullptr,
+    };
+    private_fd::set_hooks(&kTestHooks);
+
+    // fstat(fda), then replace fda with fdb via dup2 before apply_guest_mode(stA, nullptr, fda).
+    int workfd = dup(fda);
+    struct stat stA{};
+    check(workfd >= 0 && fstat(workfd, &stA) == 0, "fd-swap cache test: fstat A");
+    check(dup2(fdb, workfd) == workfd, "fd-swap cache test: dup2 B over workfd");
+    struct stat stale_fd = stA;
+    darwin::apply_guest_mode(stale_fd, nullptr, workfd);
+
+    // Subsequent lookup of original inode A must still see owner 0 / mode 0644, not B's 501 / 0400.
+    struct stat verifyA{};
+    check(fstat(fda, &verifyA) == 0, "fd-swap cache test: fstat original A");
+    darwin::apply_guest_mode(verifyA, nullptr, fda);
+    check(verifyA.st_uid == 0 && verifyA.st_gid == 0 && (verifyA.st_mode & 07777) == 0644,
+          "concurrent dup2 does not poison original inode's xattr cache");
+
+    // Path-based miss must also go through the synchronized high-fd hook.
+    char fp[512];
+    snprintf(fp, sizeof fp, "%s/pinhook", dir);
+    int fdp = open(fp, O_CREAT | O_RDWR, 0644);
+    if (fdp >= 0) close(fdp);
+    struct stat stp{};
+    check(stat(fp, &stp) == 0, "pin-hook test: stat");
+    darwin::apply_guest_mode(stp, fp, -1);
+    check(hook_path_calls > 0 && hook_dup_calls > 0 && hook_release_calls == hook_path_calls + hook_dup_calls &&
+              all_high_fds,
+          "apply_guest_mode coordinates temporary pins above fileport::kPrivate via private_fd::Hooks");
+    private_fd::set_hooks(nullptr);
+
+    if (workfd >= 0) close(workfd);
+    if (fda >= 0) close(fda);
+    if (fdb >= 0) close(fdb);
+    unlink(fa);
+    unlink(fb);
+    unlink(fp);
   }
 
   unlink(app);

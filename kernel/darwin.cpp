@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 #include "path.h"
+#include "private_fd.h"
 
 namespace idroid::darwin {
 
@@ -700,17 +701,37 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
       cur.ctim_sec = st.st_ctim.tv_sec;
       cur.ctim_nsec = st.st_ctim.tv_nsec;
 
-      // For path-based misses, pin the inode with O_PATH and verify (dev, ino, ctim) against `st`
-      // so a concurrent rename/exchange cannot store another file's xattrs under `st.st_ino`.
+      // Pin the inode via a synchronized private descriptor above fileport::kPrivate and verify
+      // (dev, ino, ctim) against `st` so neither a concurrent rename/exchange (path lookups) nor
+      // a concurrent dup2/close (descriptor lookups) can cache another inode's xattrs under `st`,
+      // and the temporary descriptor can never collide with a guest low-fd slot.
       int pin = -1;
+      bool pin_sync = false;
       bool can_cache = gen != 0;
       char proc[32];
       bool use_proc = false;
       const char* probe_path = host_path;
       int probe_fd = fd;
       bool probe_follow = follow;
-      if (fd < 0 && host_path != nullptr) {
-        pin = open(host_path, O_PATH | O_CLOEXEC | (follow ? 0 : O_NOFOLLOW));
+      if (fd >= 0) {
+        pin = private_fd::acquire_dup(fd, &pin_sync);
+        if (pin >= 0) {
+          struct ::stat pst{};
+          if (fstat(pin, &pst) == 0 && pst.st_dev == st.st_dev && pst.st_ino == st.st_ino &&
+              pst.st_ctim.tv_sec == st.st_ctim.tv_sec && pst.st_ctim.tv_nsec == st.st_ctim.tv_nsec) {
+            probe_fd = pin;
+          } else {
+            // Concurrent dup2/mutation changed the inode or ctime behind fd; do not cache.
+            can_cache = false;
+            private_fd::release(pin, pin_sync);
+            pin = -1;
+            pin_sync = false;
+          }
+        } else {
+          can_cache = false;
+        }
+      } else if (host_path != nullptr) {
+        pin = private_fd::acquire_path(host_path, O_PATH | O_CLOEXEC | (follow ? 0 : O_NOFOLLOW), &pin_sync);
         if (pin >= 0) {
           struct ::stat pst{};
           if (fstat(pin, &pst) == 0 && pst.st_dev == st.st_dev && pst.st_ino == st.st_ino &&
@@ -723,12 +744,15 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
           } else {
             // Concurrent rename/mutation changed the inode or ctime behind host_path; do not cache.
             can_cache = false;
-            close(pin);
+            private_fd::release(pin, pin_sync);
             pin = -1;
+            pin_sync = false;
           }
         } else {
           can_cache = false;
         }
+      } else {
+        can_cache = false;
       }
 
       // Single listxattr probe: when a file carries no user.idroid.* xattrs (>95% of files),
@@ -797,7 +821,7 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
           cur.bitflags |= 8u;
         }
       }
-      if (pin >= 0) close(pin);
+      if (pin >= 0) private_fd::release(pin, pin_sync);
       // Only commit to the cache if the inode stayed pinned/matched and no concurrent metadata
       // write or namespace mutation invalidated the generation during probing.
       if (can_cache && xattr_gen_load() == gen) {

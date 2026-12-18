@@ -62,6 +62,7 @@
 #include "lock.h"
 #include "memobj.h"
 #include "path.h"
+#include "private_fd.h"
 #include "sandbox.h"
 #include "shm.h"
 #include "signals.h"
@@ -376,6 +377,7 @@ Sys open_microphone(int dflags, bool demand) {
 
 // Guard private reply sockets and video fences across guest fork, close, dup and exec.
 Lock g_open_lock;
+thread_local uint32_t t_open_lock_depth = 0;
 std::vector<int> g_pending_opens;
 bool g_execing;
 unsigned g_opening;
@@ -385,6 +387,20 @@ unsigned g_opening;
 // extra fcntl(fd, F_GETFD) syscall.
 std::atomic<uint32_t> g_open_sync_active{0};
 std::atomic<uint32_t> g_fast_fd_changes{0};
+
+struct OpenLockHold {
+  bool locked;
+  OpenLockHold() : locked(t_open_lock_depth == 0) {
+    if (locked) g_open_lock.lock();
+    ++t_open_lock_depth;
+  }
+  ~OpenLockHold() {
+    --t_open_lock_depth;
+    if (locked) g_open_lock.unlock();
+  }
+  OpenLockHold(const OpenLockHold&) = delete;
+  OpenLockHold& operator=(const OpenLockHold&) = delete;
+};
 
 void begin_open_fd_sync() {
   g_open_sync_active.fetch_add(1, std::memory_order_seq_cst);
@@ -399,17 +415,98 @@ struct OpenSyncGuard {
   OpenSyncGuard& operator=(const OpenSyncGuard&) = delete;
 };
 
+int private_acquire_path(const char* path, int flags, bool* need_sync) {
+  const bool nested = t_open_lock_depth > 0;
+  if (!nested) begin_open_fd_sync();
+  int hi = -1;
+  {
+    OpenLockHold hold;
+    int raw = open(path, flags);
+    if (raw >= 0) {
+      hi = fcntl(raw, F_DUPFD_CLOEXEC, fileport::kPrivate);
+      close(raw);
+      if (hi >= 0) g_pending_opens.push_back(hi);
+    }
+  }
+  if (hi < 0) {
+    if (!nested) end_open_fd_sync();
+    *need_sync = false;
+    return -1;
+  }
+  *need_sync = !nested;
+  return hi;
+}
+
+int private_acquire_dup(int fd, bool* need_sync) {
+  const bool nested = t_open_lock_depth > 0;
+  if (!nested) begin_open_fd_sync();
+  int hi = -1;
+  {
+    OpenLockHold hold;
+    hi = fcntl(fd, F_DUPFD_CLOEXEC, fileport::kPrivate);
+    if (hi >= 0) g_pending_opens.push_back(hi);
+  }
+  if (hi < 0) {
+    if (!nested) end_open_fd_sync();
+    *need_sync = false;
+    return -1;
+  }
+  *need_sync = !nested;
+  return hi;
+}
+
+void private_release(int fd, bool need_sync) {
+  if (fd < 0) return;
+  {
+    OpenLockHold hold;
+    std::erase(g_pending_opens, fd);
+    close(fd);
+  }
+  if (need_sync) end_open_fd_sync();
+}
+
+int private_publish_persistent(const char* path, int flags, std::atomic<int>& target) {
+  int cur = target.load(std::memory_order_acquire);
+  if (cur >= 0) return cur;
+  const bool nested = t_open_lock_depth > 0;
+  if (!nested) begin_open_fd_sync();
+  int hi = -1;
+  {
+    OpenLockHold hold;
+    cur = target.load(std::memory_order_acquire);
+    if (cur >= 0) {
+      hi = cur;
+    } else {
+      int raw = open(path, flags);
+      if (raw >= 0) {
+        hi = fcntl(raw, F_DUPFD_CLOEXEC, fileport::kPrivate);
+        close(raw);
+        if (hi >= 0) target.store(hi, std::memory_order_release);
+      }
+    }
+  }
+  if (!nested) end_open_fd_sync();
+  return hi;
+}
+
+const private_fd::Hooks kPrivateFdHooks{
+    private_acquire_path,
+    private_acquire_dup,
+    private_release,
+    private_publish_persistent,
+};
+
 struct LockedOpen {
   bool active;
   explicit LockedOpen(bool requested) : active(requested) {
     if (!requested) return;
-    Hold hold(g_open_lock);
+    OpenLockHold hold;
     if (g_execing) active = false;
     else ++g_opening;
   }
   ~LockedOpen() {
     if (!active) return;
-    Hold hold(g_open_lock);
+    OpenLockHold hold;
     --g_opening;
   }
 };
@@ -419,11 +516,16 @@ struct LockedOpen {
 // replaces it). Never hold the open guard across its SO_LINGER wait.
 // For an empty slot, serialize the replacement with descriptor delivery.
 template<class F>
-int change_fd(int fd, F change) {
+int change_fd(int fd, F change, int src_fd = -1) {
   if (!g_has_so_linger.load(std::memory_order_relaxed) &&
       g_open_sync_active.load(std::memory_order_acquire) == 0) {
     g_fast_fd_changes.fetch_add(1, std::memory_order_seq_cst);
     if (g_open_sync_active.load(std::memory_order_seq_cst) == 0) {
+      if (memobj::is_internal_fd(fd) || (src_fd >= 0 && memobj::is_internal_fd(src_fd))) {
+        g_fast_fd_changes.fetch_sub(1, std::memory_order_release);
+        errno = EBADF;
+        return -1;
+      }
       int r = change();
       g_fast_fd_changes.fetch_sub(1, std::memory_order_release);
       return r;
@@ -431,9 +533,13 @@ int change_fd(int fd, F change) {
     g_fast_fd_changes.fetch_sub(1, std::memory_order_release);
   }
   {
-    Hold hold(g_open_lock);
+    OpenLockHold hold;
+    if (memobj::is_internal_fd(fd) || (src_fd >= 0 && memobj::is_internal_fd(src_fd))) {
+      errno = EBADF;
+      return -1;
+    }
     for (int pending : g_pending_opens) {
-      if (pending == fd) {
+      if (pending == fd || (src_fd >= 0 && pending == src_fd)) {
         errno = EBADF;
         return -1;
       }
@@ -549,7 +655,7 @@ int checked_write_open(const char* name, int flags, mode_t mode, bool& created) 
   int reopen = flags & ~(O_CREAT | O_EXCL | O_NOFOLLOW);
   OpenSyncGuard sync;
   {
-    Hold hold(g_open_lock);
+    OpenLockHold hold;
     int how = O_PATH | O_CLOEXEC | (flags & (O_NOFOLLOW | O_DIRECTORY));
     created = false;
     for (int i = 0;; ++i) {
@@ -614,7 +720,7 @@ int checked_write_open(const char* name, int flags, mode_t mode, bool& created) 
     fd = open(link, reopen);
   }
   int error = errno;
-  Hold hold(g_open_lock);
+  OpenLockHold hold;
   std::erase(g_pending_opens, pinned);
   close(pinned);
   if (error) errno = error;
@@ -746,7 +852,7 @@ int locked_open(ThreadHost* th, const char* name, int flags, mode_t mode, int op
   int receiver, child;
   OpenSyncGuard sync;
   {
-    Hold hold(g_open_lock);
+    OpenLockHold hold;
     int pair[2];
     if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair)) return -1;
     receiver = fcntl(pair[0], F_DUPFD_CLOEXEC, fileport::kPrivate);
@@ -777,7 +883,7 @@ int locked_open(ThreadHost* th, const char* name, int flags, mode_t mode, int op
     threads::BlockingGuard bg(!(flags & O_NONBLOCK));
     error = wait_open(th, child, receiver);
   }
-  Hold hold(g_open_lock);
+  OpenLockHold hold;
   std::erase(g_pending_opens, receiver);
   // Serialize descriptor installation and truncation with guest close,
   // replacement and fork. In particular, MSG_CTRUNC must leave data intact.
@@ -1158,7 +1264,7 @@ void* map_file(void* addr, size_t len, int prot, int flags, int fd, off_t off,
     // Protect the probe slot from guest close/dup2 and fork from allocation
     // through release. Never keep this guard across mmap or clone.
     OpenSyncGuard sync;
-    Hold guard(g_open_lock);
+    OpenLockHold guard;
     ownership = mapped_flock(fd);
   }
   if (ownership == MappingLock::None) {
@@ -2382,7 +2488,7 @@ Lock g_ulock_waiters_lock;
 // fence wait. The high slots also keep guest fd operations off the pipe.
 VideoFence::VideoFence() {
   begin_open_fd_sync();
-  Hold hold(g_open_lock);
+  OpenLockHold hold;
   int pair[2];
   if (g_execing || pipe2(pair, O_CLOEXEC | O_NONBLOCK)) {
     end_open_fd_sync();
@@ -2403,7 +2509,7 @@ VideoFence::VideoFence() {
 }
 
 void VideoFence::drop_reader() {
-  Hold hold(g_open_lock);
+  OpenLockHold hold;
   std::erase(g_pending_opens, reader);
   close(std::exchange(reader, -1));
 }
@@ -2411,7 +2517,7 @@ void VideoFence::drop_reader() {
 VideoFence::~VideoFence() {
   if (writer < 0) return;
   {
-    Hold hold(g_open_lock);
+    OpenLockHold hold;
     if (reader >= 0) {
       std::erase(g_pending_opens, reader);
       close(reader);
@@ -2426,13 +2532,13 @@ VideoFence::~VideoFence() {
 // SETEXEC can otherwise replace a descriptor under an outstanding flock
 // and unmap the waiting thread's stack before the syscall returns.
 bool begin_open_exec() {
-  Hold hold(g_open_lock);
+  OpenLockHold hold;
   if (g_opening || g_execing) return false;
   g_execing = true;
   return true;
 }
 void end_open_exec() {
-  Hold hold(g_open_lock);
+  OpenLockHold hold;
   g_execing = false;
 }
 void open_before_fork() {
@@ -2448,6 +2554,7 @@ void open_after_fork(bool child) {
     g_pending_opens.clear();
     g_opening = 0;
     g_execing = false;
+    t_open_lock_depth = 0;
     g_open_sync_active.store(0, std::memory_order_relaxed);
     g_fast_fd_changes.store(0, std::memory_order_relaxed);
   }
@@ -2464,7 +2571,7 @@ Sys checked_truncate(const char* name, int64_t length) {
   const auto& cr = proc::cred();
   if (!cr.euid) return host(truncate(name, length));
   OpenSyncGuard sync;
-  Hold hold(g_open_lock);
+  OpenLockHold hold;
   struct Request {
     const char* path;
     int64_t length;
@@ -2508,10 +2615,15 @@ Sys checked_truncate(const char* name, int64_t length) {
 bool is_open_receiver(int fd) {
   if (fd < fileport::kPrivate || g_open_sync_active.load(std::memory_order_acquire) == 0)
     return false;
-  Hold hold(g_open_lock);
+  OpenLockHold hold;
   for (int pending : g_pending_opens)
     if (pending == fd) return true;
   return false;
+}
+
+bool is_internal_fd(int fd) {
+  return fd == kLogFd || fileport::is_endpoint(fd) || proc::is_image_fd(fd) ||
+         memobj::is_internal_fd(fd) || is_open_receiver(fd);
 }
 
 bool synthetic_device(const char* host_path) {
@@ -2526,6 +2638,7 @@ void init_status_lock() {
   g_status_lock = new (shm::alloc(sizeof(shm::Lock))) shm::Lock();
   g_open_mode_lock = new (shm::alloc(sizeof(shm::Lock))) shm::Lock();
   g_pipe_nosigpipe_ever = new (shm::alloc(sizeof(std::atomic<uint32_t>))) std::atomic<uint32_t>(0);
+  private_fd::set_hooks(&kPrivateFdHooks);
 }
 
 void reset_sync_after_fork() {
@@ -2547,8 +2660,7 @@ void reset_fd_slots_after_fork() {
 }
 
 int close_guest_slot(int fd) {
-  if (fd == kLogFd || fileport::is_endpoint(fd) || proc::is_image_fd(fd) ||
-      memobj::is_internal_fd(fd)) {
+  if (is_internal_fd(fd)) {
     errno = EBADF;
     return -1;
   }
@@ -2561,17 +2673,16 @@ int close_guest_slot(int fd) {
 }
 
 int replace_guest_slot(int from, int to, int flags) {
-  if (to == kLogFd || fileport::is_endpoint(to) || proc::is_image_fd(to) ||
-      memobj::is_internal_fd(to) || memobj::is_internal_fd(from)) {
+  if (is_internal_fd(to) || is_internal_fd(from)) {
     errno = EBADF;
     return -1;
   }
   Hold guard(fd_slot(to));
-  if (memobj::is_internal_fd(to)) {
+  if (memobj::is_internal_fd(to) || memobj::is_internal_fd(from)) {
     errno = EBADF;
     return -1;
   }
-  return change_fd(to, [&] { return flags ? dup3(from, to, flags) : dup2(from, to); });
+  return change_fd(to, [&] { return flags ? dup3(from, to, flags) : dup2(from, to); }, from);
 }
 
 namespace {
@@ -4142,6 +4253,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
             ::kill(getpid(), lsig);
           },
           kLogFd,
+          is_internal_fd,
       };
       if (bsd_aio::call(n, a, &r, kAioOps)) return r;
       ILOG(kMissing, "bsd %s (%d)", bsd_name(n), n);

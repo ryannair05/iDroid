@@ -46,10 +46,12 @@ struct Desc {
   uint8_t right;
   uint8_t copy, dealloc;
   uint32_t port;     // port id (0: null, kDead: dead)
+  uint32_t port_gen; // generation of `port` at copyin time
   uint32_t count;
   uint64_t size;
   uint8_t* data;     // OOL bytes (shared arena)
   uint32_t* ports;   // OOL ports (shared arena)
+  uint32_t* port_gens;  // OOL port generations (shared arena)
   uint8_t* rights;
   uint64_t guard_ctx;
   uint16_t guard_flags;
@@ -59,12 +61,21 @@ struct Msg {
   Msg* next;
   uint32_t bits;
   uint32_t id;
-  uint32_t reply_port;
+  // Mutually exclusive: IOKit interest callbacks carry a weak notifier port_key (has_io_notifier)
+  // and have no sender-supplied reply port until copyout converts it into a send right.
+  union {
+    uint64_t io_notifier;
+    struct {
+      uint32_t port;
+      uint32_t gen;
+    } reply;
+  };
   uint32_t dest_send_port;  // destination port whose srights ref this message owns (0 if none)
-  uint64_t io_notifier;  // the weak notifier reference carried by an IOKit callback
+  uint32_t dest_send_gen;
   uint32_t ndesc;
   uint8_t dest_right, reply_right;
   bool starts_io_interest;  // the first descriptor owns the registration right
+  bool has_io_notifier;     // io_notifier arm of the union is active
   Desc* descs;
   uint8_t* body;
   uint32_t body_len;
@@ -185,7 +196,7 @@ struct Task {
   uint32_t task_port;           // port id of its task port
   uint32_t task_name_port;      // port id of its restricted task_name port
   uint64_t special[16];         // special ports (port keys, a send right each)
-  uint32_t registered[3];       // mach_ports_register / PSPA_REGISTERED_PORTS
+  uint64_t registered[3];       // mach_ports_register / PSPA_REGISTERED_PORTS (port keys)
   uint32_t name_next;
   uint32_t name_hi;             // one past highest name index ever allocated in this task
   static constexpr uint32_t kNameFreeQ = 256;
@@ -221,7 +232,7 @@ struct Ipc {
   uint32_t port_free_tail;      // FIFO ring tail of recycled port ids
   uint32_t task_hi;             // one past highest task slot ever allocated
   uint32_t host_port, host_priv_port, clock_port;
-  uint32_t host_special[64];  // host special ports set by launchd (port ids, a send right each)
+  uint64_t host_special[64];  // host special ports set by launchd (port keys, a send right each)
   uint64_t io_object[kMaxIoObjects];  // the port of each registry entry, by its node: a port_key (0: none yet)
   uint32_t port_free_q[kMaxPorts];  // O(1) FIFO reuse maximizes reuse distance (avoids send-once/queued ABA)
   Port ports[kMaxPorts];
@@ -574,13 +585,6 @@ bool port_alive(uint32_t id, uint32_t gen) {
   return p.used && p.alive && p.gen == gen;
 }
 
-NotifyRef make_notify_ref(uint32_t id) {
-  if (!id || id == kDead) return {};
-  const Port& p = g->ports[id];
-  if (!p.used || !p.alive) return {};
-  return {id, p.gen};
-}
-
 bool notify_alive(NotifyRef r) { return port_alive(r.port, r.gen); }
 
 void so_dn_add(Port& p, int t, uint32_t idx) {
@@ -617,16 +621,10 @@ void detach_dn_notify(int t, uint32_t idx, Entry& e) {
 
 void notify(NotifyRef r, uint32_t msgid, uint32_t value);
 
-void free_name_in(int t, uint32_t name) {
-  Entry* e = entry_in(t, name);
-  if (!e) return;
-  uint32_t idx = index_of(name);
-  NotifyRef dn = e->dn_notify;
-  detach_dn_notify(t, idx, *e);
-  clear_rev(t, e->port, idx);
-  uint8_t next_gen = static_cast<uint8_t>((e->gen + 1u) & 0x3fu);
-  *e = {};
-  e->gen = next_gen;
+void release_name_slot(int t, uint32_t idx, Entry& e) {
+  uint8_t next_gen = static_cast<uint8_t>((e.gen + 1u) & 0x3fu);
+  e = {};
+  e.gen = next_gen;
   if (idx >= 0x10 && idx < kMaxNames) {
     Task& tk = g->tasks[t];
     constexpr uint32_t kMask = Task::kNameFreeQ - 1;
@@ -636,6 +634,16 @@ void free_name_in(int t, uint32_t name) {
       tk.name_free_tail = next_tail;
     }
   }
+}
+
+void free_name_in(int t, uint32_t name) {
+  Entry* e = entry_in(t, name);
+  if (!e) return;
+  uint32_t idx = index_of(name);
+  NotifyRef dn = e->dn_notify;
+  detach_dn_notify(t, idx, *e);
+  clear_rev(t, e->port, idx);
+  release_name_slot(t, idx, *e);
   if (dn) notify(dn, 65 /*MACH_NOTIFY_PORT_DELETED*/, name);
 }
 void free_name(uint32_t name) { free_name_in(g_task, name); }
@@ -793,7 +801,7 @@ void drop_io_callbacks(uint32_t wake, uint64_t key) {
   Msg* prev = nullptr;
   for (Msg* m = p.head; m;) {
     Msg* next = m->next;
-    if (m->io_notifier == key) {
+    if (m->has_io_notifier && m->io_notifier == key) {
       (prev ? prev->next : p.head) = next;
       if (p.tail == m) p.tail = prev;
       --p.count;
@@ -908,8 +916,8 @@ void notify_send_once(uint32_t id) {
   enqueue(id, m);
 }
 
-void release_right(uint32_t id, uint8_t right) {
-  if (!id || id == kDead) return;
+void release_right(uint32_t id, uint32_t gen, uint8_t right) {
+  if (!id || id == kDead || !port_alive(id, gen)) return;
   if (right == R_SEND) drop_send(id);
   else if (right == R_RECEIVE) kill_port(id);
   else if (right == R_SEND_ONCE) notify_send_once(id);
@@ -917,19 +925,23 @@ void release_right(uint32_t id, uint8_t right) {
 
 void destroy_msg(Msg* m) {
   if (!m) return;
-  if (m->io_notifier) {
+  if (m->has_io_notifier) {
     // An unread callback gone: the next change sends another.
     if (const uint32_t id = port_for_key(m->io_notifier)) g->ports[id].interest_queued = false;
+  } else {
+    release_right(m->reply.port, m->reply.gen, m->reply_right);
   }
-  if (m->dest_send_port) drop_send(m->dest_send_port);
-  release_right(m->reply_port, m->reply_right);
+  if (m->dest_send_port && port_alive(m->dest_send_port, m->dest_send_gen))
+    drop_send(m->dest_send_port);
   for (uint32_t i = 0; i < m->ndesc; ++i) {
     Desc& d = m->descs[i];
-    if (d.type == 0 || d.type == 4) release_right(d.port, d.right);
+    if (d.type == 0 || d.type == 4) release_right(d.port, d.port_gen, d.right);
     shm::free(d.data);
     if (d.ports) {
-      for (uint32_t k = 0; k < d.count; ++k) release_right(d.ports[k], d.rights[k]);
+      for (uint32_t k = 0; k < d.count; ++k)
+        release_right(d.ports[k], d.port_gens ? d.port_gens[k] : 0, d.rights[k]);
       shm::free(d.ports);
+      shm::free(d.port_gens);
       shm::free(d.rights);
     }
   }
@@ -1042,6 +1054,7 @@ void kill_port(uint32_t id, bool wake_self) {
       m->descs[0].type = 0;
       m->descs[0].right = R_RECEIVE;
       m->descs[0].port = id;
+      m->descs[0].port_gen = p.gen;
       m->body_len = 0;
       m->body = nullptr;
       enqueue(n.port, m);
@@ -1136,15 +1149,15 @@ void track_timer(uint32_t id) {
     g_ntimers = kRebuildTimers;
 }
 
-// Inserts a right to port `id` into task t; returns the name.
-uint32_t insert_in(int t, uint32_t id, uint8_t right) {
+// Inserts a right to port `id` (with generation `gen`) into task t; returns the name.
+uint32_t insert_in(int t, uint32_t id, uint32_t gen, uint8_t right) {
   if (!id) return 0;
-  if (id == kDead || !g->ports[id].alive) return kDead;
+  if (id == kDead || !port_alive(id, gen)) return kDead;
   Port& p = g->ports[id];
   if (right == R_SEND_ONCE) {
     uint32_t n = try_alloc_name_in(t);
     if (!n) {  // the task's name space is full: the right is let go, the holder sees a dead name
-      release_right(id, right);
+      release_right(id, gen, right);
       return kDead;
     }
     Entry* e = entry_in(t, n);
@@ -1158,7 +1171,7 @@ uint32_t insert_in(int t, uint32_t id, uint8_t right) {
   if (!n || !entry_in(t, n) || entry_in(t, n)->port != id) {
     n = try_alloc_name_in(t);
     if (!n) {
-      release_right(id, right);
+      release_right(id, gen, right);
       return kDead;
     }
     Entry* ne = entry_in(t, n);
@@ -1180,7 +1193,10 @@ uint32_t insert_in(int t, uint32_t id, uint8_t right) {
   }
   return n;
 }
-uint32_t insert(uint32_t id, uint8_t right) { return insert_in(g_task, id, right); }
+uint32_t insert(uint32_t id, uint32_t gen, uint8_t right) { return insert_in(g_task, id, gen, right); }
+uint32_t insert_live(uint32_t id, uint8_t right) {
+  return insert_in(g_task, id, (id && id != kDead) ? g->ports[id].gen : 0, right);
+}
 
 // Returns the previous notification send-once right into the caller's namespace without
 // aborting when the name table is full (dead or null previous rights need no slot).
@@ -1212,8 +1228,10 @@ uint8_t result_type(uint32_t disposition) {
 }
 
 // Takes a right out of task t's space for a message.
-bool copyin_in(int t, uint32_t name, uint32_t disposition, uint32_t* id_out, uint8_t* right_out) {
+bool copyin_in(int t, uint32_t name, uint32_t disposition, uint32_t* id_out, uint32_t* gen_out,
+               uint8_t* right_out) {
   *id_out = 0;
+  *gen_out = 0;
   *right_out = R_NONE;
   if (!name) return true;
   if (name == kDead) { *id_out = kDead; return true; }
@@ -1225,6 +1243,7 @@ bool copyin_in(int t, uint32_t name, uint32_t disposition, uint32_t* id_out, uin
     return true;
   }
   uint32_t id = e->port;
+  uint32_t gen = e->port_gen;
   Port& p = g->ports[id];
   switch (disposition) {
     case 16:  // MOVE_RECEIVE
@@ -1247,11 +1266,12 @@ bool copyin_in(int t, uint32_t name, uint32_t disposition, uint32_t* id_out, uin
     case 17:  // MOVE_SEND
       if (!e->send_urefs) return false;
       if (--e->send_urefs == 0 && !e->recv && !e->sonce) free_name_in(t, name);
+      if (!port_alive(id, gen)) { *id_out = kDead; return true; }
       *right_out = R_SEND;
       break;
     case 18:  // MOVE_SEND_ONCE
       if (!e->sonce) return false;
-      if (!e->recv && !e->send_urefs && !port_alive(id, e->port_gen)) {
+      if (!e->recv && !e->send_urefs && !port_alive(id, gen)) {
         if (--e->sonce == 0) free_name_in(t, name);
         *id_out = kDead;
         return true;
@@ -1261,27 +1281,32 @@ bool copyin_in(int t, uint32_t name, uint32_t disposition, uint32_t* id_out, uin
       break;
     case 19:  // COPY_SEND
       if (!e->send_urefs && p.kind != Kind::kKobj) return false;
+      if (!port_alive(id, gen)) { *id_out = kDead; return true; }
       p.srights++;
       *right_out = R_SEND;
       break;
     case 20:  // MAKE_SEND
       if (!e->recv && p.kind != Kind::kKobj) return false;
+      if (!port_alive(id, gen)) { *id_out = kDead; return true; }
       p.srights++;
       p.mscount++;
       *right_out = R_SEND;
       break;
     case 21:  // MAKE_SEND_ONCE
       if (!e->recv && p.kind != Kind::kKobj) return false;
+      if (!port_alive(id, gen)) { *id_out = kDead; return true; }
       *right_out = R_SEND_ONCE;
       break;
     default:
       return false;
   }
   *id_out = id;
+  *gen_out = gen;
   return true;
 }
-bool copyin(uint32_t name, uint32_t disposition, uint32_t* id_out, uint8_t* right_out) {
-  return copyin_in(g_task, name, disposition, id_out, right_out);
+bool copyin(uint32_t name, uint32_t disposition, uint32_t* id_out, uint32_t* gen_out,
+            uint8_t* right_out) {
+  return copyin_in(g_task, name, disposition, id_out, gen_out, right_out);
 }
 
 uint32_t trailer_size(uint64_t options) {
@@ -1351,7 +1376,7 @@ uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t l
     m->sender_auid = trap::audit_auid_of(m->sender_asid);
   }
   uint32_t local_disp = (bits >> 8) & 0x1F;
-  if (local && !copyin(local, local_disp, &m->reply_port, &m->reply_right)) {
+  if (local && !copyin(local, local_disp, &m->reply.port, &m->reply.gen, &m->reply_right)) {
     shm::free(m);
     return MACH_SEND_INVALID_RIGHT;
   }
@@ -1423,7 +1448,7 @@ uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t l
       if (d.type == 0) {
         uint32_t name;
         memcpy(&name, raw, 4);
-        if (!copyin(name, raw[10], &d.port, &d.right)) {
+        if (!copyin(name, raw[10], &d.port, &d.port_gen, &d.right)) {
           m->ndesc = i;
           destroy_msg(m);
           return MACH_SEND_INVALID_RIGHT;
@@ -1434,7 +1459,7 @@ uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t l
         memcpy(&d.guard_ctx, raw, 8);
         memcpy(&d.guard_flags, raw + 8, 2);
         memcpy(&name, raw + 12, 4);
-        if (!copyin(name, raw[10], &d.port, &d.right)) {
+        if (!copyin(name, raw[10], &d.port, &d.port_gen, &d.right)) {
           m->ndesc = i;
           destroy_msg(m);
           return MACH_SEND_INVALID_RIGHT;
@@ -1464,10 +1489,11 @@ uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t l
         d.dealloc = raw[8];
         d.count = cnt;
         d.ports = shm::make<uint32_t>(cnt ? cnt : 1);
+        d.port_gens = shm::make<uint32_t>(cnt ? cnt : 1);
         d.rights = shm::make<uint8_t>(cnt ? cnt : 1);
         const uint32_t* nm = reinterpret_cast<const uint32_t*>(addr);
         for (uint32_t k = 0; k < cnt; ++k) {
-          if (!copyin(nm[k], raw[10], &d.ports[k], &d.rights[k])) {
+          if (!copyin(nm[k], raw[10], &d.ports[k], &d.port_gens[k], &d.rights[k])) {
             // The names before this one were taken: they go with the message.
             d.count = k;
             m->ndesc = i + 1;
@@ -1509,6 +1535,7 @@ void free_msg_storage(Msg* m) {
     if (d.data) shm::free(d.data);
     if (d.ports) {
       shm::free(d.ports);
+      shm::free(d.port_gens);
       shm::free(d.rights);
     }
   }
@@ -1549,7 +1576,7 @@ void activate_io_interest(uint64_t key) {
 // and snapshot port metadata. Repurposes d.port / d.ports[k] to hold receiver names.
 CopyoutMeta prepare_copyout_msg(Msg* m, uint32_t dest_id) {
   CopyoutMeta meta{};
-  if (m->io_notifier) {
+  if (m->has_io_notifier) {
     // Queued messages must not keep a released registration alive. IOKit checks
     // for an outstanding user reference before invoking the callback.
     const uint32_t id = port_for_key(m->io_notifier);
@@ -1557,11 +1584,14 @@ CopyoutMeta prepare_copyout_msg(Msg* m, uint32_t dest_id) {
       g->ports[id].srights++;
       g->ports[id].interest_queued = false;  // read: the next change sends another
     }
-    m->reply_port = id ? id : kDead;
+    m->has_io_notifier = false;
+    m->reply.port = id ? id : kDead;
+    m->reply.gen = id ? g->ports[id].gen : 0;
     m->reply_right = R_SEND;
   }
-  meta.reply_name = insert(m->reply_port, m->reply_right);
-  m->reply_port = 0;
+  meta.reply_name = insert(m->reply.port, m->reply.gen, m->reply_right);
+  m->reply.port = 0;
+  m->reply.gen = 0;
   Port& dp = g->ports[dest_id];
   uint32_t idx = rev(g_task)[dest_id];
   meta.local_name = idx ? name_of(g_task, idx) : 0;
@@ -1572,16 +1602,20 @@ CopyoutMeta prepare_copyout_msg(Msg* m, uint32_t dest_id) {
       Desc& d = m->descs[i];
       if (d.type == 0 || d.type == 4) {
         const uint32_t id = d.port;
-        if (m->starts_io_interest) meta.io_interest = port_key(id);
-        d.port = insert(id, d.right);
+        const uint32_t gen = d.port_gen;
+        if (m->starts_io_interest && port_alive(id, gen)) meta.io_interest = port_key(id);
+        d.port = insert(id, gen, d.right);
       } else if (d.type == 2) {
-        for (uint32_t k = 0; k < d.count; ++k) d.ports[k] = insert(d.ports[k], d.rights[k]);
+        for (uint32_t k = 0; k < d.count; ++k)
+          d.ports[k] = insert(d.ports[k], d.port_gens ? d.port_gens[k] : 0, d.rights[k]);
       }
     }
   }
   if (uint32_t dport = m->dest_send_port) {
+    uint32_t dgen = m->dest_send_gen;
     m->dest_send_port = 0;
-    drop_send(dport);
+    m->dest_send_gen = 0;
+    if (port_alive(dport, dgen)) drop_send(dport);
   }
   return meta;
 }
@@ -2104,9 +2138,9 @@ int task_create_for_spawn(int32_t pid, int parent, bool inherit_vm) {
     memcpy(g->tasks[t].comm, g->tasks[parent].comm, sizeof g->tasks[t].comm);
   // Special and registered ports are inherited: each copy holds a send right.
   for (int i = 0; i < 3; ++i) {
-    uint32_t id = g->tasks[parent].registered[i];
-    if (id && id != kDead && g->ports[id].alive) {
-      g->tasks[t].registered[i] = id;
+    uint64_t key = g->tasks[parent].registered[i];
+    if (uint32_t id = port_for_key(key)) {
+      g->tasks[t].registered[i] = key;
       g->ports[id].srights++;
     }
   }
@@ -2195,7 +2229,7 @@ void task_destroy(int t, int32_t pid) {
     return id;
   };
   for (auto& right : tk.special) drop_send(port_for_key(consume(right)));
-  for (auto& right : tk.registered) drop_send(consume(right));
+  for (auto& right : tk.registered) drop_send(port_for_key(consume(right)));
   // Its threads and semaphores go with it (whoever else holds a right has a dead name).
   while (uint32_t id = tk.owned_head) {
     owner_unlink(id);
@@ -2278,7 +2312,7 @@ uint32_t task_port_name(int t, int32_t pid) {
   if (t < 0 || t >= kMaxTasks || !g->tasks[t].used || (pid >= 0 && g->tasks[t].pid != pid)) return 0;
   uint32_t id = g->tasks[t].task_port;
   g->ports[id].srights++;
-  return insert(id, R_SEND);
+  return insert_live(id, R_SEND);
 }
 
 uint32_t task_name_port_name(int t, int32_t expected_pid) {
@@ -2289,7 +2323,7 @@ uint32_t task_name_port_name(int t, int32_t expected_pid) {
     return 0;
   uint32_t id = g->tasks[t].task_name_port;
   g->ports[id].srights++;
-  return insert(id, R_SEND);
+  return insert_live(id, R_SEND);
 }
 
 int special_port_get(int t, int which, uint32_t* name) {
@@ -2308,7 +2342,7 @@ int special_port_get(int t, int which, uint32_t* name) {
   if (!id) return 0;
   if (id == kDead || !g->ports[id].alive) { *name = kDead; return 0; }
   g->ports[id].srights++;
-  *name = insert(id, R_SEND);
+  *name = insert_live(id, R_SEND);
   return 0;
 }
 
@@ -2319,6 +2353,7 @@ int special_port_set(int t, int which, uint32_t name) {
   if (name && name != kDead) {
     Entry* e = entry(name);
     if (!e || (!e->send_urefs && !e->recv)) return 17;
+    if (!port_alive(e->port, e->port_gen)) return 17;
     id = e->port;
     g->ports[id].srights++;
   }
@@ -2333,12 +2368,15 @@ int host_special_get(int which, uint32_t* name) {
   uint32_t id = 0;
   if (which == 1) id = g->host_port;
   else if (which == 2) id = g->host_priv_port;
-  else if (which > 0 && which < 64) id = g->host_special[which];
-  else return 4;
+  else if (which > 0 && which < 64) {
+    uint64_t key = g->host_special[which];
+    id = key ? port_for_key(key) : 0;
+    if (key && !id) id = kDead;
+  } else return 4;
   if (!id) return 0;
   if (id == kDead || !g->ports[id].alive) { *name = kDead; return 0; }
   g->ports[id].srights++;
-  *name = insert(id, R_SEND);
+  *name = insert_live(id, R_SEND);
   return 0;
 }
 
@@ -2349,11 +2387,12 @@ int host_special_set(int which, uint32_t name) {
   if (name && name != kDead) {
     Entry* e = entry(name);
     if (!e || (!e->send_urefs && !e->recv)) return 17;
+    if (!port_alive(e->port, e->port_gen)) return 17;
     id = e->port;
     g->ports[id].srights++;
   }
-  drop_send(g->host_special[which]);
-  g->host_special[which] = id;
+  drop_send(port_for_key(g->host_special[which]));
+  g->host_special[which] = id ? port_key(id) : 0;
   return 0;
 }
 
@@ -2361,11 +2400,13 @@ int registered_get(int t, int which, uint32_t* name) {
   IpcHold h;
   *name = 0;
   if (t < 0 || t >= kMaxTasks || which < 0 || which >= 3) return 4;
-  uint32_t id = g->tasks[t].registered[which];
+  uint64_t key = g->tasks[t].registered[which];
+  uint32_t id = key ? port_for_key(key) : 0;
+  if (key && !id) id = kDead;
   if (!id) return 0;
   if (id == kDead || !g->ports[id].alive) { *name = kDead; return 0; }
   g->ports[id].srights++;
-  *name = insert(id, R_SEND);
+  *name = insert_live(id, R_SEND);
   return 0;
 }
 
@@ -2376,11 +2417,12 @@ int registered_set(int t, int which, uint32_t name) {
   if (name && name != kDead) {
     Entry* e = entry(name);
     if (!e || (!e->send_urefs && !e->recv)) return 17;
+    if (!port_alive(e->port, e->port_gen)) return 17;
     id = e->port;
     g->ports[id].srights++;
   }
-  drop_send(g->tasks[t].registered[which]);
-  g->tasks[t].registered[which] = id;
+  drop_send(port_for_key(g->tasks[t].registered[which]));
+  g->tasks[t].registered[which] = id ? port_key(id) : 0;
   return 0;
 }
 
@@ -2404,7 +2446,7 @@ uint32_t kobject_port(mig::Kobj kind, uint64_t data) {
   g->ports[id].srights = 1;
   if (kind == mig::Kobj::kThread || kind == mig::Kobj::kSemaphore)
     owner_link(g_task, id);
-  return insert(id, R_SEND);
+  return insert_live(id, R_SEND);
 }
 
 // A registry entry has one port, as on XNU (iokit_make_object_port), for whoever asks and
@@ -2425,7 +2467,7 @@ static uint32_t io_object_id(uint64_t node) {
 
 uint32_t io_object_port(uint32_t node) {
   IpcHold h;
-  return insert(io_object_id(node), R_SEND);
+  return insert_live(io_object_id(node), R_SEND);
 }
 
 // The thread `name` stands for ended: its port dies, and the names tasks have for it become
@@ -2483,7 +2525,7 @@ uint32_t kobject_copyout_send(uint64_t key, mig::Kobj kind) {
   Port& p = g->ports[id];
   if (p.kind != Kind::kKobj || p.kobj != kind || p.owner_task != g_task) return 0;
   p.srights++;
-  return insert(id, R_SEND);
+  return insert_live(id, R_SEND);
 }
 
 // WebKit passes semaphore send rights between WebContent and the GPU process.
@@ -2627,7 +2669,7 @@ void eventlink_create(uint32_t names[2]) {
   }
   for (int k = 0; k < 2; ++k) {
     g->ports[ids[k]].el_peer_gen = g->ports[ids[1 - k]].gen;
-    names[k] = insert(ids[k], R_SEND);
+    names[k] = insert_live(ids[k], R_SEND);
   }
 }
 
@@ -2897,14 +2939,15 @@ int port_extract_right(int task, int32_t expected_pid, uint32_t name, uint32_t d
   if (!task_matches(task, expected_pid)) return 16;  // KERN_INVALID_TASK
   if (int kr = extract_check(task, name, disposition)) return kr;
   uint32_t id = 0;
+  uint32_t gen = 0;
   uint8_t right = R_NONE;
-  if (!copyin_in(task, name, disposition, &id, &right)) return 17;  // KERN_INVALID_RIGHT
+  if (!copyin_in(task, name, disposition, &id, &gen, &right)) return 17;  // KERN_INVALID_RIGHT
   if (id == kDead) {
     *out_name = kDead;
     *out_disposition = disposition == 18 ? 18 : 17;
     return 0;
   }
-  *out_name = insert_in(g_task, id, right);
+  *out_name = insert_in(g_task, id, gen, right);
   *out_disposition = right == R_RECEIVE ? 16 : right == R_SEND_ONCE ? 18 : 17;
   return 0;
 }
@@ -3060,9 +3103,7 @@ int port_destroy(int task, uint32_t name, int32_t expected_pid) {
   NotifyRef dn = e->dn_notify;
   detach_dn_notify(task, idx, *e);
   clear_rev(task, ep, idx);
-  uint8_t next_gen = static_cast<uint8_t>((e->gen + 1u) & 0x3fu);
-  *e = {};
-  e->gen = next_gen;
+  release_name_slot(task, idx, *e);
   if (was_pset) {
     if (port_alive(ep, ep_gen)) destroy_set(ep);
   } else if (!was_dead && port_alive(ep, ep_gen)) {
@@ -3222,10 +3263,11 @@ int port_insert_right_into(int t, uint32_t name, uint32_t poly, uint32_t disposi
   if (pe->dead_urefs || !port_alive(id, gen)) return 20;  // KERN_INVALID_CAPABILITY
   if (int kr = extract_check(g_task, poly, disposition)) return kr;
   uint32_t cid = 0;
+  uint32_t cgen = 0;
   uint8_t right = R_NONE;
-  if (!copyin(poly, disposition, &cid, &right) || cid != id) return 17;  // KERN_INVALID_RIGHT
+  if (!copyin(poly, disposition, &cid, &cgen, &right) || cid != id) return 17;  // KERN_INVALID_RIGHT
   auto refuse = [&](int kr) {
-    release_right(id, right);
+    release_right(id, cgen, right);
     return kr;
   };
   if (index_of(name) >= kMaxNames) return refuse(3);  // KERN_NO_SPACE
@@ -3383,9 +3425,10 @@ int port_request_notification_in(int t, uint32_t name, int32_t msgid, uint32_t s
                                  uint32_t notify_name, uint32_t disposition, uint32_t* previous) {
   if (notify_name && notify_name != kDead && result_type(disposition) != R_SEND_ONCE) return 17;
   uint32_t nid = 0;
+  uint32_t ngen = 0;
   uint8_t right = R_NONE;
-  if (notify_name && !copyin(notify_name, disposition, &nid, &right)) return 17;
-  NotifyRef nref = make_notify_ref(nid);
+  if (notify_name && !copyin(notify_name, disposition, &nid, &ngen, &right)) return 17;
+  NotifyRef nref = (nid && nid != kDead && port_alive(nid, ngen)) ? NotifyRef{nid, ngen} : NotifyRef{};
   auto fail = [&](int kr) {
     if (notify_alive(nref)) notify_send_once(nref.port);
     return kr;
@@ -3575,11 +3618,13 @@ bool io_interest_notify(uint64_t key, uint32_t msg_id, const void* body, uint32_
   m->id = msg_id;
   m->bits = 0x80000000u;
   m->dest_right = R_SEND;
+  m->has_io_notifier = true;
   m->io_notifier = key;
   m->ndesc = 1;
   m->descs = shm::make<Desc>();
   m->descs[0].type = 0;
   m->descs[0].port = service;
+  m->descs[0].port_gen = g->ports[service].gen;
   m->descs[0].right = R_SEND;
   m->init_body(size);
   memcpy(m->body, body, size);
@@ -3597,9 +3642,10 @@ uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_
                      uint64_t reply_notifier) {
   IpcHold h;
   const uint32_t notifier = port_for_key(reply_notifier);
-  uint32_t dest_id;
-  uint8_t right;
-  if (!copyin(dest_name, dest_disposition, &dest_id, &right) || !dest_id || dest_id == kDead) {
+  uint32_t dest_id = 0;
+  uint32_t dest_gen = 0;
+  uint8_t right = R_NONE;
+  if (!copyin(dest_name, dest_disposition, &dest_id, &dest_gen, &right) || !dest_id || dest_id == kDead) {
     drop_send(notifier);
     return MACH_SEND_INVALID_DEST;
   }
@@ -3609,14 +3655,18 @@ uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_
   Msg* m;
   uint64_t r = copyin_msg(msg, size, bits & ~0x1F1Fu, 0, id, Sender::kKernel, &m);
   if (r) {
-    release_right(dest_id, right);
+    release_right(dest_id, dest_gen, right);
     drop_send(notifier);
     return r;
   }
   m->dest_right = right;
-  if (right == R_SEND) m->dest_send_port = dest_id;
+  if (right == R_SEND) {
+    m->dest_send_port = dest_id;
+    m->dest_send_gen = dest_gen;
+  }
   if (notifier) {
     m->descs[0].port = notifier;
+    m->descs[0].port_gen = g->ports[notifier].gen;
     m->starts_io_interest = true;
   }
   enqueue(dest_id, m);
@@ -3704,7 +3754,8 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
     {
       IpcHold h;
       Entry* re = entry(a.remote);
-      if (re && !re->dead_urefs && re->port != kDead && g->ports[re->port].kind == Kind::kKobj) {
+      if (re && !re->dead_urefs && re->port != kDead && port_alive(re->port, re->port_gen) &&
+          g->ports[re->port].kind == Kind::kKobj) {
         kind = g->ports[re->port].kobj;
         kdata = g->ports[re->port].kobj_data;
         if (kind == mig::Kobj::kTask || kind == mig::Kobj::kTaskName) {
@@ -3712,9 +3763,10 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
           if (slot >= 0 && slot < kMaxTasks && g->tasks[slot].used) kpid = g->tasks[slot].pid;
         }
       } else {
-        uint32_t dest_id;
-        uint8_t right;
-        if (!copyin(a.remote, remote_disp, &dest_id, &right) || !dest_id || dest_id == kDead) {
+        uint32_t dest_id = 0;
+        uint32_t dest_gen = 0;
+        uint8_t right = R_NONE;
+        if (!copyin(a.remote, remote_disp, &dest_id, &dest_gen, &right) || !dest_id || dest_id == kDead) {
           Entry* de = entry(a.remote);
           ILOG(kMissing, "ikernel: pid %d send id %#x to %#x: invalid dest (%s, was port %u)",
                g->tasks[g_task].pid, a.id, a.remote,
@@ -3726,10 +3778,13 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
           send_err = copyin_msg(buf, a.send_size, a.bits, a.local, a.id, Sender::kTask, &m, &deallocs);
           if (!send_err) {
             m->dest_right = right == R_RECEIVE ? static_cast<uint8_t>(R_SEND) : right;
-            if (right == R_SEND) m->dest_send_port = dest_id;
+            if (right == R_SEND) {
+              m->dest_send_port = dest_id;
+              m->dest_send_gen = dest_gen;
+            }
             enqueue(dest_id, m);
           } else {
-            release_right(dest_id, right);
+            release_right(dest_id, dest_gen, right);
           }
         }
       }
@@ -3803,7 +3858,7 @@ uint32_t mk_timer_create() {
   IpcHold h;
   uint32_t id = try_alloc_port(Kind::kTimer);
   if (!id) return 0;  // MACH_PORT_NULL: the table is full
-  return insert(id, R_RECEIVE);
+  return insert_live(id, R_RECEIVE);
 }
 
 int mk_timer_destroy(uint32_t name) {

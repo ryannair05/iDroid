@@ -29,6 +29,7 @@
 #include "log.h"
 #include "maps_reader.h"
 #include "path.h"
+#include "private_fd.h"
 #include "proc.h"
 #include "region_notes.h"
 #include "shm.h"
@@ -1113,17 +1114,7 @@ namespace {
 std::atomic<pid_t> g_maps_pid{0};
 
 int procmap_query_fd() {
-  int fd = g_maps_fd.load(std::memory_order_acquire);
-  if (fd >= 0) return fd;
-  int raw = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
-  if (raw < 0) return -1;
-  int hi = fcntl(raw, F_DUPFD_CLOEXEC, fileport::kPrivate);
-  close(raw);
-  if (hi < 0) return -1;
-  int expected = -1;
-  if (g_maps_fd.compare_exchange_strong(expected, hi, std::memory_order_acq_rel)) return hi;
-  close(hi);
-  return expected;
+  return private_fd::publish_persistent("/proc/self/maps", O_RDONLY | O_CLOEXEC, g_maps_fd);
 }
 
 // Point-queries an open `/proc/*/maps` fd via PROCMAP_QUERY for the first non-PROT_NONE VMA in
