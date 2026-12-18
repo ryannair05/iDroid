@@ -98,9 +98,12 @@ func prepareData(root, ikernel string, lockscreen bool) error {
 	if err := os.MkdirAll(managed, 0o755); err != nil {
 		return err
 	}
+	sbPlist := filepath.Join(managed, "com.apple.springboard.plist")
 	if lockscreen {
-		os.Remove(filepath.Join(managed, "com.apple.springboard.plist"))
-	} else if err := writePlist(filepath.Join(managed, "com.apple.springboard.plist"), map[string]any{"SBDontLockEver": true}); err != nil {
+		if err := os.Remove(sbPlist); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	} else if err := writePlist(sbPlist, map[string]any{"SBDontLockEver": true}); err != nil {
 		return err
 	}
 	// An 8-bit framebuffer (BGRA). The firmware's display has extended colour
