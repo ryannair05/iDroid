@@ -4,7 +4,6 @@
 // resolved here, component by component, so that absolute link targets stay inside the
 // root (the firmware has many: /var -> private/var, /System/Cryptexes/OS -> ...).
 #pragma once
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -14,6 +13,17 @@ struct stat;
 namespace idroid::path {
 
 inline constexpr size_t kMax = 4096;
+
+// Set once at startup on hosts that allow openat2.
+inline bool g_direct_lookup = false;
+
+// Whether a name ends in a slash (but is not "/"): it asks for the directory its last component
+// names, so namei follows a last link whatever the call's flags say (and refuses it under
+// *_NOFOLLOW_ANY), and what it finds has to be a directory. The resolver drops the slash.
+inline bool names_directory(const char* guest) {
+  const size_t n = guest ? strlen(guest) : 0;
+  return n > 1 && guest[n - 1] == '/';
+}
 
 // Fast decimal formatters for hot /proc and shm paths (avoids __vfprintf overhead).
 inline char* append_u64(char* dst, char* end, uint64_t v) {
@@ -92,19 +102,6 @@ inline bool has_nofollow_prefix(const char* guest) {
 }
 
 void set_root(const char* host_root);
-// Initializes the cross-process path resolution cache generation counter in shared memory.
-void init_cache(std::atomic<uint64_t>* shared_gen);
-// Shared-memory lock-free seqlock cache of immutable sealed system prefixes (/System, /usr, ...),
-// shared across all guest processes so cold app launches hit warm path resolution immediately.
-size_t sys_cache_bytes();
-void init_sys_cache(void* shared_mem);
-// Maps a root-scoped shared generation page beside root() (<root>/../.ikernel-fsgen) so
-// independent ikernel runs sharing the same root (e.g. --scratch beside a booted system)
-// invalidate both directory and xattr caches across runs. Disables mutable directory/xattr
-// caching (sets g_fs_gen and *xattr_out to nullptr) if a root-wide page cannot be mapped.
-void init_root_cache(std::atomic<uint64_t>** xattr_out = nullptr);
-// Invalidates all cached parent-directory resolutions across every guest process.
-void invalidate_cache();
 const char* root();
 size_t root_len();
 
@@ -134,6 +131,10 @@ const char* process_cwd();
 // Changes the process's working directory, or with thread the calling thread's own
 // (__pthread_chdir); returns 0 or a Darwin errno.
 int chdir(const char* guest, bool thread = false);
+int chdir_fd(int fd, bool thread = false);
+// As seen through /proc/self/fd. If supplied, sealed_host receives the
+// canonical host path only for a sealed system entry. Empty otherwise.
+int fd_guest_path(int fd, char* out, char* sealed_host = nullptr);
 // The calling thread goes back to the process's working directory (__pthread_fchdir(-1)).
 void thread_cwd_clear();
 // In a child just forked: the forking thread's own directory becomes the process's.
@@ -154,16 +155,14 @@ int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out
 // whether it did.
 int resolve_stat(const char* guest, bool follow_last, char* host_out, struct stat* st_out,
                  bool* have_st, const char* base_guest = nullptr);
-// Fast parent-directory lookup without lstat on the leaf: returns true and populates host_out
-// when the parent directory is cached in the per-thread directory cache and the resolved path
-// is not under /dev/. Callers using this for open(2) MUST pass O_NOFOLLOW and fall back to
-// resolve() on ELOOP/ENOENT/ENOTDIR.
-bool fast_open_candidate(const char* guest, char* host_out);
 
 // Resolved host paths. After link fails, return the Linux errno or zero for
 // a shared WebKit cache body (NetworkCache on iOS, WebKitCache on macOS).
 // unlink_file follows unlink(2)'s return convention.
 int link_fallback(const char* src, const char* dst, int error);
 int unlink_file(const char* name);
+// Whether the host path name is one of the links link_fallback made for a WebKit cache body
+// (the hash in Blobs, a record) where a hard link was denied: body gets the file it stands for.
+bool blob_alias(const char* name, char* body);
 
 }  // namespace idroid::path

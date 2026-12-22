@@ -6,6 +6,7 @@
 #include <sys/file.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/xattr.h>
 #include <cerrno>
 #include <cstdio>
@@ -13,7 +14,6 @@
 #include <unistd.h>
 
 #include "path.h"
-#include "private_fd.h"
 
 namespace idroid::darwin {
 
@@ -87,10 +87,13 @@ int open_flags_to_linux(int d, const char* host_path) {
   if (d & O_SYMLINK_) {
     // O_SYMLINK opens regular files normally. O_PATH would make fremovexattr
     // fail with EBADF when BrowserEngineKit marks a completed download syncable.
+    // Directories too, as XNU does: an O_PATH one lists nothing (getdents64 EBADF), and
+    // mkbom, which opens the folder it records with O_SYMLINK, wrote an empty BOM (so
+    // pkgbuild could build no package).
     // Keep O_NOFOLLOW even if a link replaces the file between lstat and open.
     l |= O_NOFOLLOW;
     struct stat st;
-    if (!host_path || lstat(host_path, &st) != 0 || !S_ISREG(st.st_mode)) l |= O_PATH;
+    if (!host_path || lstat(host_path, &st) != 0 || !(S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))) l |= O_PATH;
   }
   return l;
 }
@@ -130,57 +133,6 @@ void stat_from_linux(const struct ::stat& s, stat64_* o) {
 }
 
 
-namespace {
-constexpr const char* kOwnerAttr = "user.idroid.owner";
-constexpr const char* kFlagsAttr = "user.idroid.flags";
-constexpr const char* kCrtimeAttr = "user.idroid.crtime";
-
-// Per-thread xattr metadata cache keyed by (st_dev, st_ino, st_ctim, shared_xattr_gen).
-// Linux updates st_ctim at coarse clock-tick granularity, so successive metadata writes
-// within the same tick can leave st_ctim unchanged; the shared generation counter ensures
-// concurrent mutations from other threads, forked processes, or separate runs sharing the
-// root immediately invalidate stale entries.
-struct XattrMetaEntry {
-  uint64_t dev;
-  uint64_t ino;
-  int64_t ctim_sec;
-  int64_t ctim_nsec;
-  uint64_t gen;
-  uint32_t uid;
-  uint32_t gid;
-  uint32_t flags;
-  int64_t crtime_sec;
-  int64_t crtime_nsec;
-  uint16_t mode;
-  uint8_t valid;     // 1 = populated
-  uint8_t bitflags;  // bit 0: has_owner, bit 1: has_mode, bit 3: has_crtime
-};
-constexpr size_t kXattrCacheSize = 128;
-thread_local XattrMetaEntry t_xattr_cache[kXattrCacheSize]{};
-std::atomic<uint64_t> g_local_xattr_gen{1};
-std::atomic<uint64_t>* g_xattr_gen = &g_local_xattr_gen;
-
-inline uint64_t xattr_gen_load() {
-  return g_xattr_gen ? g_xattr_gen->load(std::memory_order_acquire) : 0;
-}
-
-inline size_t xattr_slot(uint64_t dev, uint64_t ino) {
-  uint64_t h = (dev * 0x9e3779b97f4a7c15ull) ^ (ino * 0xbf58476d1ce4e5b9ull);
-  h ^= h >> 30;
-  return static_cast<size_t>(h) & (kXattrCacheSize - 1);
-}
-}  // namespace
-
-void init_xattr_cache(std::atomic<uint64_t>* shared_gen) {
-  g_xattr_gen = shared_gen;
-}
-
-void invalidate_xattr_cache() {
-  if (!g_xattr_gen) return;
-  uint64_t n = g_xattr_gen->fetch_add(1, std::memory_order_acq_rel) + 1;
-  if (n == 0) g_xattr_gen->fetch_add(1, std::memory_order_acq_rel);
-}
-
 int set_guest_mode(const char* host_path, int fd, uint32_t mode, bool follow) {
   if (host_path ? is_read_only_host_path(host_path) : is_read_only_fd(fd)) return EROFS_;
   struct ::stat st;
@@ -199,11 +151,13 @@ int set_guest_mode(const char* host_path, int fd, uint32_t mode, bool follow) {
     if (fd >= 0) fremovexattr(fd, kModeAttr);
     else removexattr(host_path, kModeAttr);
   }
-  invalidate_xattr_cache();
   return 0;
 }
 
+constexpr const char* kOwnerAttr = "user.idroid.owner";
+constexpr const char* kFlagsAttr = "user.idroid.flags";
 constexpr const char* kDocumentAttr = "user.idroid.docid";
+
 // Files on the immutable System volume or /dev default to root:wheel and normally carry no
 // user.idroid.* xattrs. Set-ID firmware files are the exception: extraction records their
 // APFS owner/group so exec does not collapse a nonzero setgid group to wheel. Skipping the
@@ -296,9 +250,7 @@ int stage_guest_flags(const char* proc, uint32_t flags, uint32_t id, uint32_t ne
   record.before = {flags, id};
   record.after = {next ? flags | UF_TRACKED_ : flags & ~UF_TRACKED_, next};
   if (int e = save_name(proc, record)) return e;
-  if (setxattr(proc, kFlagsAttr, &record, sizeof record, 0)) return err(errno);
-  invalidate_xattr_cache();
-  return 0;
+  return setxattr(proc, kFlagsAttr, &record, sizeof record, 0) ? err(errno) : 0;
 }
 
 static int write_flags(const char* host_path, int fd, bool follow, FileFlags value) {
@@ -307,7 +259,6 @@ static int write_flags(const char* host_path, int fd, bool follow, FileFlags val
                   : follow ? setxattr(host_path, kFlagsAttr, &value, size, 0)
                            : lsetxattr(host_path, kFlagsAttr, &value, size, 0);
   if (r != 0 && (g_macos_ssv || (errno != ENOTSUP && errno != EOPNOTSUPP))) return err(errno);
-  invalidate_xattr_cache();
   return 0;
 }
 
@@ -338,10 +289,13 @@ int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow) 
     if (fd >= 0) fremovexattr(fd, kFlagsAttr);
     else if (follow) removexattr(host_path, kFlagsAttr);
     else lremovexattr(host_path, kFlagsAttr);
-    invalidate_xattr_cache();
     return 0;
   }
   return write_flags(host_path, fd, follow, {flags, document});
+}
+
+namespace {
+constexpr const char* kCrtimeAttr = "user.idroid.crtime";
 }
 
 // Where no creation time is kept: on a macOS guest the sealed System volume only (its
@@ -383,7 +337,6 @@ int set_guest_crtime(const char* host_path, int fd, int64_t sec, int64_t nsec, b
               : (follow ? setxattr(host_path, kCrtimeAttr, v, sizeof v, 0)
                         : lsetxattr(host_path, kCrtimeAttr, v, sizeof v, 0));
   if (r != 0 && errno != ENOTSUP && errno != EOPNOTSUPP) return err(errno);
-  invalidate_xattr_cache();
   return 0;
 }
 
@@ -436,9 +389,11 @@ bool is_macos_sealed_guest_path(const char* guest_path) {
   auto pfx = [&](const char* s, size_t len) {
     return strncmp(guest_path, s, len) == 0 && (guest_path[len] == 0 || guest_path[len] == '/');
   };
+  // /usr/local is a firmlink into the Data volume (/usr/share/firmlinks): installers and
+  // package managers write there.
   return (pfx("/System", 7) && !pfx("/System/Volumes/Data", 20) &&
           !pfx("/System/Volumes/Hardware", 24)) ||
-         pfx("/usr", 4) || pfx("/bin", 4) || pfx("/sbin", 5);
+         (pfx("/usr", 4) && !pfx("/usr/local", 10)) || pfx("/bin", 4) || pfx("/sbin", 5);
 }
 
 bool is_macos_sealed_host_path(const char* host_path) {
@@ -458,6 +413,16 @@ bool is_macos_sealed_fd(int fd) {
   if (n <= 0) return false;
   buf[n] = 0;
   return is_macos_sealed_host_path(buf);
+}
+
+void whole_second_times(struct ::stat& st) {
+  st.st_atim.tv_nsec = 0;
+  st.st_mtim.tv_nsec = 0;
+  st.st_ctim.tv_nsec = 0;
+}
+
+void sealed_volume_times(const char* host_path, struct ::stat& st) {
+  if (is_macos_sealed_host_path(host_path)) whole_second_times(st);
 }
 
 bool (*g_read_only_folders)() = nullptr;
@@ -587,8 +552,12 @@ uint32_t get_guest_flags(const char* host_path, int fd, bool follow, uint32_t* d
   return flags;
 }
 
-// Without a recorded owner: the mobile user's home is mobile's (501), the rest root's.
-uint32_t default_owner(const char* host_path, int fd) {
+// Without a recorded owner: the user's home is the user's, the rest root:wheel. On iOS that is
+// mobile:mobile (501:501). On a Mac a user's primary group is staff (20): fwprep provisions
+// darwin as 501:20 (its passwd line and dslocal record), and XNU reports /Users/darwin so.
+Owner default_owner(const char* host_path, int fd) {
+  constexpr uint32_t kUser = 501, kStaff = 20;
+  const Owner user{kUser, g_macos_ssv ? kStaff : kUser};
   char buf[4096];
   // A descriptor, or a file named through one (/proc/self/fd/N): where it is says whose.
   const bool through_fd = host_path && strncmp(host_path, "/proc/self/fd/", 14) == 0;
@@ -596,22 +565,57 @@ uint32_t default_owner(const char* host_path, int fd) {
     char link[64];
     if (!through_fd) path::format_proc_self_fd(link, sizeof link, fd);
     ssize_t n = readlink(through_fd ? host_path : link, buf, sizeof buf - 1);
-    if (n <= 0) return 0;
+    if (n <= 0) return {0, 0};
     buf[n] = 0;
     host_path = buf;
   }
   const size_t rl = path::root_len();
-  const char* p = (rl > 1 && strncmp(host_path, path::root(), rl) == 0) ? host_path + rl : host_path;
+  const char* p = (rl > 1 && strncmp(host_path, path::root(), rl) == 0 &&
+                   (host_path[rl] == '/' || !host_path[rl]))
+                      ? host_path + rl
+                      : host_path;
+  // A Mac's /Applications is root:admin (and 775): the admin users install apps there.
+  constexpr uint32_t kAdmin = 80;
+  if (g_macos_ssv && (!strcmp(p, "/Applications") || !strcmp(p, "/Applications/")))
+    return {0, kAdmin};
   for (const char* s = strchr(p, '/'); s; s = strchr(s + 1, '/')) {
     if (s[1] == 'p' && strncmp(s, "/private/var/", 13) == 0) {
-      if (strncmp(s + 13, "mobile", 6) == 0 && (s[19] == 0 || s[19] == '/')) return 501;
-      if (strncmp(s + 13, "jb/var/mobile", 13) == 0 && (s[26] == 0 || s[26] == '/')) return 501;
+      if (strncmp(s + 13, "mobile", 6) == 0 && (s[19] == 0 || s[19] == '/')) return user;
+      if (strncmp(s + 13, "jb/var/mobile", 13) == 0 && (s[26] == 0 || s[26] == '/')) return user;
     } else if (s[1] == 'U' && strncmp(s, "/Users/", 7) == 0 && s[7] != 0 &&
-               strncmp(s + 7, "Shared", 6) != 0) {
-      return 501;
+               !(strncmp(s + 7, "Shared", 6) == 0 && (s[13] == 0 || s[13] == '/'))) {
+      return user;
     }
   }
-  return 0;
+  return {0, 0};
+}
+
+// A symbolic link has no owner of its own here: Linux keeps user.* attributes off links, so
+// none can be recorded. Whoever made one could write to the directory it is in, which as a rule
+// is that directory's owner's: a link a user makes in a folder of theirs outside the home (their
+// temporary directory under /private/var/folders, where Squirrel's ShipIt stages an update and
+// then takes ownership of every item) is theirs as on XNU, not root's.
+static Owner link_owner(const char* host_path, int fd) {
+  char buf[path::kMax];
+  const bool through_fd = host_path && strncmp(host_path, "/proc/self/fd/", 14) == 0;
+  if (!host_path || through_fd) {
+    char link[64];
+    if (!through_fd) path::format_proc_self_fd(link, sizeof link, fd);
+    ssize_t n = readlink(through_fd ? host_path : link, buf, sizeof buf - 1);
+    if (n <= 0) return default_owner(host_path, fd);
+    buf[n] = 0;
+    host_path = buf;
+  }
+  const char* slash = strrchr(host_path, '/');
+  if (!slash) return default_owner(host_path, -1);
+  char parent[path::kMax];
+  const size_t length = slash == host_path ? 1 : static_cast<size_t>(slash - host_path);  // "/" kept
+  if (length >= sizeof parent) return default_owner(host_path, -1);
+  memcpy(parent, host_path, length);
+  parent[length] = 0;
+  uint32_t own[2];
+  if (lgetxattr(parent, kOwnerAttr, own, sizeof own) == sizeof own) return {own[0], own[1]};
+  return default_owner(parent, -1);
 }
 
 // Whether host_path is under the installed apps' directory: at the start of the guest's path,
@@ -653,9 +657,14 @@ int app_bundle_denies_rename(const char* from, const char* to, uint32_t euid, ui
 int set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool follow, bool is_new) {
   if (host_path ? is_read_only_host_path(host_path) : is_read_only_fd(fd)) return EROFS_;
   uint32_t v[2] = {uid, gid};
-  uint32_t def = default_owner(host_path, fd);
+  // Only a pair apply_guest_mode reports where nothing is recorded may go unrecorded, and on a
+  // Mac only root's. XNU keeps a file's owner across a rename, and darwin's files move out of
+  // the home (Finder, mv) to where the default is root's: they are recorded, as they were while
+  // the home defaulted to 501:501. On iOS mobile's are not: its apps' files stay in its home,
+  // and they are most of what is written.
+  const Owner def = default_owner(host_path, fd);
   int r;
-  if (uid == def && gid == def) {
+  if (uid == def.uid && gid == def.gid && (uid == 0 || !g_macos_ssv)) {
     if (is_new) return 0;
     r = fd >= 0 ? fremovexattr(fd, kOwnerAttr)
                 : (follow ? removexattr(host_path, kOwnerAttr) : lremovexattr(host_path, kOwnerAttr));
@@ -676,22 +685,31 @@ int set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool fo
   }
   // A file system without extended attributes keeps no owner, as it keeps no flags.
   if (r != 0 && errno != ENOTSUP && errno != EOPNOTSUPP) return err(errno);
-  invalidate_xattr_cache();
   return 0;
 }
 
+}  // namespace idroid::darwin
+
+namespace idroid::proc {
+// proc.cpp's; weak, so that a program built with this file and not that one (the host
+// tests) shows a terminal as any other device.
+uint32_t pty_owner(unsigned n) __attribute__((weak));
+}  // namespace idroid::proc
+
+namespace idroid::darwin {
+
 void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool follow,
-                      bool need_owner, bool need_mode, uint32_t* flags_out,
-                      timespec_* crtime_out, bool* has_crtime_out) {
-  if (has_crtime_out) *has_crtime_out = false;
-  const bool sealed = host_path && is_macos_sealed_host_path(host_path);
-  const bool immutable = !g_macos_ssv && host_path && is_immutable_system_path(host_path);
+                      bool need_owner, bool need_mode) {
+  const bool immutable = host_path && is_immutable_system_path(host_path);
   // WebKit counts a body once while its Blobs entry has at least one record link.
-  if (!immutable && !sealed && host_path && st.st_nlink && S_ISREG(st.st_mode)) {
+  if (!immutable && host_path && st.st_nlink && S_ISREG(st.st_mode)) {
     const size_t rl = path::root_len();
-    const char* rel = (rl > 1 && strncmp(host_path, path::root(), rl) == 0) ? host_path + rl : host_path;
+    const char* rel = (rl > 1 && strncmp(host_path, path::root(), rl) == 0 &&
+                       (host_path[rl] == '/' || !host_path[rl]))
+                          ? host_path + rl
+                          : host_path;
     for (const char* b = strchr(rel, 'B'); b; b = strchr(b + 1, 'B')) {
-      if (b > host_path && b[-1] == '/' && strncmp(b, "Blobs/.idroid/", 14) == 0) {
+      if (b > rel && b[-1] == '/' && strncmp(b, "Blobs/.idroid/", 14) == 0) {
         uint32_t links;
         ssize_t n = fd >= 0 ? fgetxattr(fd, kBlobLinks, &links, sizeof links)
                             : lgetxattr(host_path, kBlobLinks, &links, sizeof links);
@@ -700,8 +718,16 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
       }
     }
   }
-  if (!need_owner && !need_mode && !flags_out && !has_crtime_out) return;
-  if (sealed || immutable) {
+  if (!need_owner && !need_mode) return;
+  if (need_owner && proc::pty_owner && S_ISCHR(st.st_mode) && major(st.st_rdev) == 136) {
+    // A pseudo-terminal's far end (Linux's devpts major; the minor is its number): the
+    // user grantpt gave it to, with the group tty, as XNU's pty_grant makes it. The host's
+    // node is the app's user's, whom the guest sees as root. Its mode is the host's.
+    st.st_uid = proc::pty_owner(minor(st.st_rdev));
+    st.st_gid = 4;
+    return;
+  }
+  if (immutable) {
     if (need_owner) {
       st.st_uid = st.st_gid = 0;
       if (st.st_mode & (S_ISUID | S_ISGID)) {
@@ -713,176 +739,8 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
         }
       }
     }
-    if (flags_out) *flags_out = sealed ? 0x00080000u /* SF_RESTRICTED */ : 0u;
     return;
   }
-  // Linux forbids user.* xattrs (EPERM) on anything other than regular files and directories.
-  if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) {
-    if (need_owner) st.st_uid = st.st_gid = default_owner(host_path, fd);
-    if (flags_out) *flags_out = 0;
-    return;
-  }
-  // Use the per-thread (dev, ino, ctime, shared_gen) cache when we know sealed-volume policy
-  // cannot apply (all iOS guests, or macOS guests with host_path already checked above) and a
-  // shared invalidation counter is installed.
-  if ((!g_macos_ssv || host_path != nullptr) && g_xattr_gen != nullptr) {
-    const uint64_t gen = xattr_gen_load();
-    XattrMetaEntry& ent = t_xattr_cache[xattr_slot(st.st_dev, st.st_ino)];
-    const bool hit = gen != 0 && ent.valid && ent.gen == gen && ent.dev == st.st_dev && ent.ino == st.st_ino &&
-                     ent.ctim_sec == st.st_ctim.tv_sec && ent.ctim_nsec == st.st_ctim.tv_nsec;
-    XattrMetaEntry cur{};
-    if (hit) {
-      cur = ent;
-    } else {
-      cur.dev = st.st_dev;
-      cur.ino = st.st_ino;
-      cur.ctim_sec = st.st_ctim.tv_sec;
-      cur.ctim_nsec = st.st_ctim.tv_nsec;
-
-      // Pin the inode via an O_PATH private descriptor above fileport::kPrivate and verify
-      // (dev, ino, ctim) against `st` so neither a concurrent rename/exchange (path lookups) nor
-      // a concurrent dup2/close (descriptor lookups) can cache another inode's xattrs under `st`.
-      // Always use O_PATH (including via /proc/self/fd/N for fd >= 0) because closing an O_PATH
-      // descriptor never releases process-owned POSIX F_SETLK record locks on Linux.
-      int pin = -1;
-      bool pin_sync = false;
-      bool can_cache = gen != 0;
-      char proc[32];
-      bool use_proc = false;
-      const char* probe_path = host_path;
-      int probe_fd = fd;
-      bool probe_follow = follow;
-      char pin_src[32];
-      const char* pin_target = nullptr;
-      int pin_flags = O_PATH | O_CLOEXEC;
-      if (fd >= 0) {
-        path::format_proc_self_fd(pin_src, sizeof pin_src, fd);
-        pin_target = pin_src;
-      } else if (host_path != nullptr) {
-        pin_target = host_path;
-        if (!follow) pin_flags |= O_NOFOLLOW;
-      }
-      if (pin_target != nullptr) {
-        pin = private_fd::acquire_path(pin_target, pin_flags, &pin_sync);
-        if (pin >= 0) {
-          struct ::stat pst{};
-          if (fstat(pin, &pst) == 0 && pst.st_dev == st.st_dev && pst.st_ino == st.st_ino &&
-              pst.st_ctim.tv_sec == st.st_ctim.tv_sec && pst.st_ctim.tv_nsec == st.st_ctim.tv_nsec) {
-            path::format_proc_self_fd(proc, sizeof proc, pin);
-            probe_path = proc;
-            probe_fd = -1;
-            probe_follow = true;
-            use_proc = true;
-          } else {
-            // Concurrent rename/dup2/mutation changed the inode or ctime; do not cache.
-            can_cache = false;
-            private_fd::release(pin, pin_sync);
-            pin = -1;
-            pin_sync = false;
-          }
-        } else {
-          can_cache = false;
-        }
-      } else {
-        can_cache = false;
-      }
-
-      // Single listxattr probe: when a file carries no user.idroid.* xattrs (>95% of files),
-      // this avoids all four getxattr syscalls (owner, mode, flags, crtime) on a cache miss.
-      char list[2048];
-      ssize_t ln;
-      if (probe_fd >= 0) {
-        ln = flistxattr(probe_fd, list, sizeof list);
-        if (ln < 0 && errno == EBADF) {
-          path::format_proc_self_fd(proc, sizeof proc, probe_fd);
-          ln = listxattr(proc, list, sizeof list);
-          probe_path = proc;
-          probe_fd = -1;
-          probe_follow = true;
-          use_proc = true;
-        }
-      } else {
-        ln = probe_follow ? listxattr(probe_path, list, sizeof list) : llistxattr(probe_path, list, sizeof list);
-      }
-
-      bool check_owner = false, check_mode = false, check_flags = false, check_crtime = false;
-      if (ln > 0) {
-        for (ssize_t i = 0; i < ln;) {
-          const char* nm = list + i;
-          const size_t nlen = strlen(nm);
-          i += static_cast<ssize_t>(nlen) + 1;
-          if (nlen > 12 && memcmp(nm, "user.idroid.", 12) == 0) {
-            if (strcmp(nm + 12, "owner") == 0) check_owner = true;
-            else if (strcmp(nm + 12, "mode") == 0) check_mode = true;
-            else if (strcmp(nm + 12, "flags") == 0) check_flags = true;
-            else if (strcmp(nm + 12, "crtime") == 0) check_crtime = true;
-          }
-        }
-      } else if (ln < 0 && errno == ERANGE) {
-        check_owner = check_mode = check_flags = check_crtime = true;
-      }
-
-      auto read_attr = [&](const char* attr, void* dst, size_t len) -> ssize_t {
-        if (probe_fd >= 0) return fgetxattr(probe_fd, attr, dst, len);
-        return probe_follow ? getxattr(probe_path, attr, dst, len) : lgetxattr(probe_path, attr, dst, len);
-      };
-
-      if (check_owner) {
-        uint32_t own[2];
-        if (read_attr(kOwnerAttr, own, sizeof own) == sizeof own) {
-          cur.uid = own[0];
-          cur.gid = own[1];
-          cur.bitflags |= 1u;
-        }
-      }
-      if (check_mode) {
-        uint16_t v = 0;
-        if (read_attr(kModeAttr, &v, sizeof v) == sizeof v) {
-          cur.mode = v;
-          cur.bitflags |= 2u;
-        }
-      }
-      if (check_flags) {
-        cur.flags = get_guest_flags(use_proc ? proc : probe_path, use_proc ? -1 : probe_fd, probe_follow);
-      }
-      if (check_crtime) {
-        int64_t crt[2];
-        if (read_attr(kCrtimeAttr, crt, sizeof crt) == sizeof crt) {
-          cur.crtime_sec = crt[0];
-          cur.crtime_nsec = crt[1];
-          cur.bitflags |= 8u;
-        }
-      }
-      if (pin >= 0) private_fd::release(pin, pin_sync);
-      // Only commit to the cache if the inode stayed pinned/matched and no concurrent metadata
-      // write or namespace mutation invalidated the generation during probing.
-      if (can_cache && xattr_gen_load() == gen) {
-        cur.valid = 1;
-        cur.gen = gen;
-        ent = cur;
-      }
-    }
-
-    if (need_owner) {
-      if (cur.bitflags & 1u) {
-        st.st_uid = cur.uid;
-        st.st_gid = cur.gid;
-      } else {
-        st.st_uid = st.st_gid = default_owner(host_path, fd);
-      }
-    }
-    if (need_mode && (cur.bitflags & 2u)) {
-      st.st_mode = (st.st_mode & S_IFMT) | (cur.mode & 07777);
-    }
-    if (flags_out) *flags_out = cur.flags;
-    if (has_crtime_out && (cur.bitflags & 8u)) {
-      *has_crtime_out = true;
-      if (crtime_out) *crtime_out = {cur.crtime_sec, cur.crtime_nsec};
-    }
-    return;
-  }
-
-  // Fallback for macOS SSV fd-only lookups where policy depends on /proc/self/fd/N.
   if (need_owner) {
     uint32_t own[2];
     ssize_t on = fd >= 0 ? fgetxattr(fd, kOwnerAttr, own, 8)
@@ -891,22 +749,15 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
       st.st_uid = own[0];
       st.st_gid = own[1];
     } else {
-      st.st_uid = st.st_gid = default_owner(host_path, fd);
+      const Owner def = S_ISLNK(st.st_mode) ? link_owner(host_path, fd) : default_owner(host_path, fd);
+      st.st_uid = def.uid;
+      st.st_gid = def.gid;
     }
   }
-  if (need_mode) {
-    uint16_t v;
-    ssize_t n = fd >= 0 ? fgetxattr(fd, kModeAttr, &v, 2)
-                        : (follow ? getxattr(host_path, kModeAttr, &v, 2) : lgetxattr(host_path, kModeAttr, &v, 2));
-    if (n == 2) st.st_mode = (st.st_mode & S_IFMT) | (v & 07777);
-  }
-  if (flags_out) *flags_out = get_guest_flags(host_path, fd, follow);
-  if (has_crtime_out) {
-    int64_t sec = 0, nsec = 0;
-    if (get_guest_crtime(host_path, fd, follow, &sec, &nsec)) {
-      *has_crtime_out = true;
-      if (crtime_out) *crtime_out = {sec, nsec};
-    }
-  }
+  if (!need_mode || S_ISLNK(st.st_mode)) return;
+  uint16_t v;
+  ssize_t n = fd >= 0 ? fgetxattr(fd, kModeAttr, &v, 2)
+                      : (follow ? getxattr(host_path, kModeAttr, &v, 2) : lgetxattr(host_path, kModeAttr, &v, 2));
+  if (n == 2) st.st_mode = (st.st_mode & S_IFMT) | (v & 07777);
 }
 }  // namespace idroid::darwin

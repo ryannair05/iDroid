@@ -24,6 +24,9 @@ inline bool is_macos() { return g_platform == 1; }
 void register_file(uint64_t dev, uint64_t ino, const char* guest_path);
 const char* known_path(uint64_t dev, uint64_t ino);
 
+// Return the original host path and file offset for a remapped cache VMA.
+const char* cache_region_path(const char* name, uint64_t lo, uint64_t hi, uint64_t& off);
+
 // Maps every subcache found in the guest directory with the cache (resolved under the
 // root). Fatal on failure.
 // The guest directory of the firmware's shared cache (the OS cryptex's, or the System
@@ -56,18 +59,8 @@ struct Image {
 };
 // Maps /usr/lib/dyld (MH_DYLINKER) at a slide. Returns 0 or a Darwin errno.
 int map_dylinker(const char* guest_path, Image* out);
-// Initializes shared-memory cache of file-backed code ranges known to contain no tpidr* reads.
-void init_tpidrro_cache();
-// Rewrites `mrs xN, tpidrro_el0` to `mov xN, x18` in a writable code range. Returns hit count.
-uint64_t rewrite_tpidrro(uint64_t addr, uint64_t len);
-// Same as rewrite_tpidrro(), consulting and populating the shared-memory clean-code cache
-// keyed by file identity (dev, ino, mtime, file_off, len) so repeat launches avoid scanning
-// and faulting untouched code pages.
-bool is_immutable_code_path(const char* guest_path);
-bool tpidrro_known_clean(uint64_t dev, uint64_t ino, int64_t mtime_sec, int64_t mtime_nsec,
-                         uint64_t file_off, uint64_t len);
-void tpidrro_mark_clean(uint64_t dev, uint64_t ino, int64_t mtime_sec, int64_t mtime_nsec,
-                        uint64_t file_off, uint64_t len);
+// Rewrites `mrs xN, tpidrro_el0` to `mov xN, x18` in a writable code range.
+void rewrite_tpidrro(uint64_t addr, uint64_t len);
 // Maps a thin or fat arm64/arm64e MH_EXECUTE. Returns 0 or a Darwin errno.
 int map_executable(const char* guest_path, Image* out);
 
