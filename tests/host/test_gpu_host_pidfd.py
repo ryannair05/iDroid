@@ -77,7 +77,7 @@ void adopt_peer(pid_t pid) { ucred peer{}; peer.pid = g_host_pid = pid;
 ''' + setup + r'''
 }
 }
-namespace fileport { bool is_endpoint(int) { return false; } bool is_internal_fd(int) { return false; } }
+namespace fileport { int g_endpoint = -1; bool is_endpoint(int fd) { return fd >= 0 && fd == g_endpoint; } bool is_internal_fd(int) { return false; } }
 namespace kevent { bool is_internal_fd(int) { return false; } void fd_gone(int) {} void fd_duplicated(int, int) {} }
 namespace wifi { bool is_internal_fd(int) { return false; } }
 namespace path {
@@ -89,7 +89,7 @@ int chdir(const char* p) { return ::chdir(p); }
 const char* process_cwd() { return "."; }
 }
 namespace darwin { int open_flags_to_linux(int flags, const char*) { return flags; } }
-namespace proc { namespace d = idroid::darwin; bool is_image_fd(int) { return false; } void set_cwd(const char*) {} }
+namespace proc { namespace d = idroid::darwin; int g_image_fd = -1; bool is_image_fd(int fd) { return fd >= 0 && fd == g_image_fd; } void set_cwd(const char*) {} }
 namespace trap {
 namespace d = idroid::darwin;
 struct Ctx {};
@@ -102,7 +102,7 @@ void note_exec_pipe(int) {}
 int spawn_open(const char*, int, unsigned) { std::abort(); }
 Lock g_open_lock, g_pipe_exec_lock, fd_slots[256];
 std::vector<int> g_pending_opens, g_pending_pipe_dups;
-''' + function(bsd, "Lock& fd_slot(int fd) {") + "\ntemplate<class F>\n" + function(bsd, "int change_fd(") + "\n" + function(bsd, "int close_guest_slot(") + "\n" + function(bsd, "int replace_guest_slot(") + "\n" + function(bsd, "static bool takes_fd(") + "\n" + front + "\n" + function(info, "bool is_hidden_fd(") + r'''
+''' + function(bsd, "Lock& fd_slot(int fd) {") + "\ntemplate<class F>\n" + function(bsd, "int change_fd(") + "\n" + function(bsd, "int close_guest_slot(") + "\n" + function(bsd, "int replace_guest_slot(") + "\n" + function(bsd, "bool is_internal_fd(") + "\n" + function(bsd, "static bool takes_fd(") + "\n" + front + "\n" + function(info, "bool is_hidden_fd(") + r'''
 }
 namespace proc {
 void file_actions(uint64_t fa, bool setexec, unsigned flags) {
@@ -192,6 +192,20 @@ int main() {
     uint64_t args[8] = {static_cast<uint64_t>(fd)};
     if (!check(trap::bsd_front(context, op, args).err == darwin::EBADF_, "BSD descriptor entry rejects pidfd")) return 1;
   }
+  // The log is below fileport::kPrivate, the others from it on.
+  proc::g_image_fd = fd + 1; fileport::g_endpoint = fd + 2;
+  for (int own : {kLogFd, fd, fd + 1, fd + 2}) {
+    for (int op : {B_read, B_pread, B_pread_nocancel, B_preadv, B_preadv_nocancel, B_write, B_pwrite, B_pwrite_nocancel,
+                   B_pwritev, B_pwritev_nocancel, B_guarded_write_np, B_guarded_writev_np, B_guarded_pwrite_np, B_lseek,
+                   B_ftruncate, B_change_fdguard_np, B_fclonefileat, B_getattrlistbulk, B_fpathconf, B_connectx}) {
+      uint64_t args[8] = {static_cast<uint64_t>(own)}, other[8] = {static_cast<uint64_t>(normal)};
+      if (!check(trap::bsd_front(context, op, args).err == darwin::EBADF_, "BSD descriptor entry rejects ikernel's own")) return 1;
+      if (!check(!trap::bsd_front(context, op, other).err, "BSD descriptor entry lets the guest's own pass")) return 1;
+    }
+    uint64_t args[8] = {static_cast<uint64_t>(own)};
+    if (!check(!trap::bsd_front(context, B_exit, args).err, "a first argument that is no descriptor passes")) return 1;
+  }
+  proc::g_image_fd = fileport::g_endpoint = -1;
   if (!check(trap::is_hidden_fd(1, 1, fd) && trap::is_hidden_fd(2, 1, fd), "self and other-process FD queries hide pidfd")) return 1;
   for (bool setexec : {false, true}) {
     action(0, fd, 0, setexec); action(1, fd, 0, setexec); action(2, normal, fd, setexec);
