@@ -2153,7 +2153,7 @@ int control_to_host(int sock, uint64_t addr, uint32_t len, std::vector<uint8_t>&
       for (uint32_t i = 0; i < count; ++i) {
         int fd;
         memcpy(&fd, cdata + 4 * i, 4);
-        if (is_open_receiver(fd)) return d::EBADF_;
+        if (is_internal_fd(fd)) return d::EBADF_;
         if (torch::is_writable_fd(fd)) return d::EPERM_;
         fds.push_back(fd);
       }

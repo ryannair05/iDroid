@@ -87,6 +87,9 @@ void init_status_lock();
 int spawn_open(const char* name, int flags, unsigned mode);
 Sys checked_truncate(const char* name, int64_t length);
 bool is_open_receiver(int fd);
+// Whether fd is one of ikernel's own (the log, a fileport endpoint, the running image, the GPU
+// host's pidfd, a pending open's): no guest call may read, write or pass it.
+bool is_internal_fd(int fd);
 bool begin_open_exec();
 void end_open_exec();
 void open_before_fork();

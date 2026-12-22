@@ -2611,6 +2611,11 @@ bool is_open_receiver(int fd) {
   return false;
 }
 
+bool is_internal_fd(int fd) {
+  return fd == kLogFd || fileport::is_endpoint(fd) || proc::is_image_fd(fd) ||
+         gpu::is_host_pidfd(fd) || is_open_receiver(fd);
+}
+
 bool synthetic_device(const char* host_path) {
   bool raw;
   uint32_t rdev;
@@ -2887,7 +2892,14 @@ static Sys transfer(int fd, bool write, Sys result, uint64_t darwin_peer = 0, ui
 static bool takes_fd(int n) {
   switch (n) {
     case B_read: case B_read_nocancel: case B_readv: case B_readv_nocancel:
+    case B_pread: case B_pread_nocancel: case B_preadv: case B_preadv_nocancel:
     case B_write: case B_write_nocancel: case B_writev: case B_writev_nocancel:
+    case B_pwrite: case B_pwrite_nocancel: case B_pwritev: case B_pwritev_nocancel:
+    case B_lseek: case B_ftruncate: case B_fsync: case B_fsync_nocancel:
+    case B_fchmod: case B_fchmod_extended: case B_fchown: case B_fchflags:
+    case B_ffsctl: case B_futimes: case B_fchdir: case B_getdirentries64:
+    case B_fstatfs64: case B_fgetattrlist: case B_fsetattrlist:
+    case B_fgetxattr: case B_fsetxattr: case B_flistxattr: case B_fremovexattr:
     case B_recvmsg: case B_recvmsg_nocancel: case B_recvmsg_x:
     case B_recvfrom: case B_recvfrom_nocancel: case B_shutdown:
     case B_sendmsg: case B_sendmsg_nocancel: case B_sendmsg_x:
@@ -4399,6 +4411,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
             ::kill(getpid(), lsig);
           },
           kLogFd,
+          is_internal_fd,
       };
       if (bsd_aio::call(n, a, &r, kAioOps)) return r;
       ILOG(kMissing, "bsd %s (%d)", bsd_name(n), n);
