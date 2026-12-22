@@ -7,6 +7,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <fts.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <removefile.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -121,6 +123,61 @@ static int renamed_hint(const char* dir) {
   return ok;
 }
 
+// /dev's listing goes on, past the entries of the folder, with ikernel's own (the ptys), whose
+// offsets start at 1 << 60. A rewind while a read gets there takes effect before it or after it;
+// after it, the next read starts over with the folder's.
+static atomic_int g_go, g_ready;
+static void* rewind_dev(void* arg) {
+  atomic_store(&g_ready, 1);
+  while (!atomic_load(&g_go)) {}
+  lseek(*(int*)arg, 0, SEEK_SET);
+  return NULL;
+}
+static ssize_t read_dev(int fd, int64_t* base) {
+  static char block[65536];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+  return syscall(SYS_getdirentries64, fd, block, sizeof block, base);
+#pragma clang diagnostic pop
+}
+static int dev_rewind(void) {
+  const int64_t own = 1ll << 60;
+  int after = 0;
+  for (int round = 0; round < 2000; ++round) {
+    int fd = open("/dev", O_RDONLY | O_DIRECTORY);
+    int64_t base = 0;
+    int reads = 0;
+    if (fd < 0) return 0;
+    // How many reads the folder's entries take, on a descriptor of its own: closed again, as
+    // the race is of the process's first listing to get to the end.
+    int count = open("/dev", O_RDONLY | O_DIRECTORY);
+    while (read_dev(count, &base) > 0 && base < own) ++reads;
+    close(count);
+    for (int i = 0; i < reads; ++i) if (read_dev(fd, &base) <= 0) return 0;
+    pthread_t t;
+    atomic_store(&g_go, 0);
+    atomic_store(&g_ready, 0);
+    if (pthread_create(&t, NULL, rewind_dev, &fd)) return 0;
+    while (!atomic_load(&g_ready)) {}
+    atomic_store(&g_go, 1);
+    for (volatile int i = 0; i < round % 200 * 10; ++i) {}
+    ssize_t n = read_dev(fd, &base);
+    pthread_join(t, NULL);
+    if (n < 0) return 0;
+    if (base >= own) {
+      ++after;
+      n = read_dev(fd, &base);
+      if (n <= 0 || base >= own) {
+        printf("/dev: the rewind of round %d is lost\n", round);
+        return 0;
+      }
+    }
+    close(fd);
+  }
+  printf("/dev: %d of 2000 rewinds came after the read\n", after);
+  return 1;
+}
+
 static const char* packed_string(const unsigned char* r, unsigned len, unsigned at) {
   attrreference_t ref;
   if (at > len || sizeof ref > len - at) return NULL;
@@ -195,7 +252,8 @@ int main(void) {
   printf("open by id after rename: %s\n", renamed ? "found" : "lost");
   int rr = removefile(dir, NULL, REMOVEFILE_RECURSIVE);
   printf("removefile: %d, directory %s\n", rr, access(dir, F_OK) == 0 ? "still there" : "gone");
-  printf(root && total == kFiles && once == kFiles && !bad && walked == kFiles + 1 && kept && renamed && rr == 0
+  int rewound = dev_rewind();
+  printf(rewound && root && total == kFiles && once == kFiles && !bad && walked == kFiles + 1 && kept && renamed && rr == 0
              ? "done\n" : "FAILED\n");
   return 0;
 }

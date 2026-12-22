@@ -3073,9 +3073,15 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       else if (whence == 4) whence = SEEK_DATA;
       const int fd = static_cast<int>(a[0]);
       const off_t off = static_cast<off_t>(a[1]);
+      if (!g_dev_synth_any.load(std::memory_order_acquire)) {
+        if (whence == SEEK_CUR && off == 0) return host(lseek(fd, 0, SEEK_CUR));  // moves nothing
+        // Under the lock, as a listing of /dev that reaches its end keeps the offset it finds
+        // there: a rewind between the two would be taken for the end, and be lost.
+        Hold hold(g_dev_synth_lock);
+        if (g_dev_synth.empty()) return host(lseek(fd, off, whence));
+      }
       char dev_dir[path::kMax];
-      if (g_dev_synth_any.load(std::memory_order_acquire) && fd_guest_path(fd, dev_dir) &&
-          !strcmp(dev_dir, "/dev")) {
+      if (fd_guest_path(fd, dev_dir) && !strcmp(dev_dir, "/dev")) {
         Hold hold(g_dev_synth_lock);
         DevSynthState* st = dev_synth_find(fd);
         if (st && (whence == SEEK_SET || whence == SEEK_CUR)) {
@@ -3123,6 +3129,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           dev_synth_sync_group(*st);
           return Sys::ok(static_cast<uint64_t>(result));
         }
+        return host(lseek(fd, off, whence));  // under the lock, as above
       }
       return host(lseek(fd, off, whence));
     }
