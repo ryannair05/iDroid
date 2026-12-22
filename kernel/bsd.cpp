@@ -3074,9 +3074,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       const int fd = static_cast<int>(a[0]);
       const off_t off = static_cast<off_t>(a[1]);
       if (!g_dev_synth_any.load(std::memory_order_acquire)) {
-        if (whence == SEEK_CUR && off == 0) return host(lseek(fd, 0, SEEK_CUR));  // moves nothing
         // Under the lock, as a listing of /dev that reaches its end keeps the offset it finds
-        // there: a rewind between the two would be taken for the end, and be lost.
+        // there: a rewind between the two would be taken for the end, and be lost. The offset is
+        // also asked for under it: a read whose last entry does not fit goes back over it.
         Hold hold(g_dev_synth_lock);
         if (g_dev_synth.empty()) return host(lseek(fd, off, whence));
       }
