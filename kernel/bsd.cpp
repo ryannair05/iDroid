@@ -1762,6 +1762,10 @@ struct DevSynthState {
 uint64_t g_dev_synth_next_group = 1;
 Lock g_dev_synth_lock;
 std::vector<DevSynthState> g_dev_synth;
+// Whether g_dev_synth has any entry, for lseek to know without the lock or a look at the
+// descriptor's name. Kept by dev_synth_changed(), called with the lock after every change.
+std::atomic<bool> g_dev_synth_any{false};
+void dev_synth_changed() { g_dev_synth_any.store(!g_dev_synth.empty(), std::memory_order_release); }
 
 DevSynthState* dev_synth_find(int fd) {
   for (auto& st : g_dev_synth)
@@ -1772,6 +1776,7 @@ DevSynthState* dev_synth_find(int fd) {
 void dev_synth_drop(int fd) {
   Hold hold(g_dev_synth_lock);
   std::erase_if(g_dev_synth, [fd](const DevSynthState& st) { return st.fd == fd; });
+  dev_synth_changed();
 }
 
 // The cursor belongs to the open file description, so a dup alias shares
@@ -1820,6 +1825,7 @@ void dev_synth_duplicated(int from, int to) {
   }
   std::erase_if(g_dev_synth, [to](const DevSynthState& st) { return st.fd == to; });
   if (have) g_dev_synth.push_back(copy);
+  dev_synth_changed();
 }
 
 // Serves synthetic entries starting at *index, advancing it past the ones
@@ -1927,6 +1933,7 @@ Sys do_getdirentries64(const uint64_t* a) {
     DevSynthState* st = dev_synth_find(fd);
     if (st && (!have_stat || st->dev != fst.st_dev || st->ino != fst.st_ino)) {
       std::erase_if(g_dev_synth, [fd](const DevSynthState& x) { return x.fd == fd; });
+      dev_synth_changed();
       st = nullptr;
     }
     if (st && st->active && st->host_eof >= 0 &&
@@ -1978,6 +1985,7 @@ Sys do_getdirentries64(const uint64_t* a) {
           fresh.ino = fst.st_ino;
           fresh.group = g_dev_synth_next_group++;
           g_dev_synth.push_back(fresh);
+          dev_synth_changed();
           st = &g_dev_synth.back();
         }
         st->host_eof = lseek(fd, 0, SEEK_CUR);
@@ -3051,7 +3059,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       const int fd = static_cast<int>(a[0]);
       const off_t off = static_cast<off_t>(a[1]);
       char dev_dir[path::kMax];
-      if (fd_guest_path(fd, dev_dir) && !strcmp(dev_dir, "/dev")) {
+      if (g_dev_synth_any.load(std::memory_order_acquire) && fd_guest_path(fd, dev_dir) &&
+          !strcmp(dev_dir, "/dev")) {
         Hold hold(g_dev_synth_lock);
         DevSynthState* st = dev_synth_find(fd);
         if (st && (whence == SEEK_SET || whence == SEEK_CUR)) {
