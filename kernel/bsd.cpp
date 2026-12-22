@@ -1221,6 +1221,7 @@ Sys do_mmap(const uint64_t* a) {
   int64_t off = static_cast<int64_t>(a[5]);
   if (len == 0) return Sys::fail(d::EINVAL_);
   bool anon = flags & d::MAP_ANON_;
+  if (!anon && is_internal_fd(fd)) return Sys::fail(d::EBADF_);
   if (flags & d::MAP_FIXED_) {
     if ((addr & (vm::kPage - 1)) || !vm::range_in_guest(addr, len)) return Sys::fail(d::EINVAL_);
     vm::note_ro_cache_write(addr, len);
@@ -2911,15 +2912,17 @@ static bool takes_fd(int n) {
     case B_accept: case B_accept_nocancel: case B_flock:
     case B_fstat: case B_fstat64: case B_fstat_extended: case B_fstat64_extended:
     case B_close: case B_close_nocancel: case B_guarded_close_np:
-    case B_guarded_write_np: case B_guarded_writev_np:
+    case B_guarded_write_np: case B_guarded_writev_np: case B_guarded_pwrite_np:
+    case B_change_fdguard_np: case B_fclonefileat: case B_getattrlistbulk:
+    case B_fpathconf: case B_connectx:
       return true;
     default: return false;
   }
 }
 
 Sys bsd(Ctx& c, int n, const uint64_t* a) {
-  if (static_cast<int>(a[0]) >= fileport::kPrivate && takes_fd(n) &&
-      (is_open_receiver(a[0]) || gpu::is_host_pidfd(static_cast<int>(a[0]))))
+  if (const int fd = static_cast<int>(a[0]);
+      (fd == kLogFd || fd >= fileport::kPrivate) && takes_fd(n) && is_internal_fd(fd))
     return Sys::fail(d::EBADF_);
   switch (n) {
     case B_exit: do_exit(static_cast<int>(a[0]));
